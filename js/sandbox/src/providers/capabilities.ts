@@ -22,6 +22,7 @@ import { vercelCapabilities } from "./vercel/capabilities";
 import { instaboxCapabilities } from "./instabox/capabilities";
 import { boxdCapabilities } from "./boxd/capabilities";
 import { orbleCapabilities } from "./orble/capabilities";
+import { runtimeCapabilities } from "./runtime/capabilities";
 import { boatCapabilities } from "./boat/capabilities";
 import { simulateCapabilities } from "./simulate/capabilities";
 
@@ -42,6 +43,7 @@ export const SANDBOX_PROVIDER_CAPABILITIES: Record<
   instabox: instaboxCapabilities,
   boxd: boxdCapabilities,
   orble: orbleCapabilities,
+  runtime: runtimeCapabilities,
   boat: boatCapabilities,
   simulate: simulateCapabilities,
 };
@@ -84,6 +86,10 @@ export const SANDBOX_PROVIDER_DISPLAY: Record<
   orble: {
     label: "Orble",
     badgeClassName: "bg-violet-700 text-white",
+  },
+  runtime: {
+    label: "Runtime",
+    badgeClassName: "bg-indigo-700 text-white",
   },
   boat: {
     label: "Boat",
