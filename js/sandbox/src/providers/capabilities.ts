@@ -21,6 +21,7 @@ import { freestyleCapabilities } from "./freestyle/capabilities";
 import { vercelCapabilities } from "./vercel/capabilities";
 import { instaboxCapabilities } from "./instabox/capabilities";
 import { boxdCapabilities } from "./boxd/capabilities";
+import { orbleCapabilities } from "./orble/capabilities";
 import { simulateCapabilities } from "./simulate/capabilities";
 
 // Colocated pure constants (see each provider's `capabilities.ts`), aggregated
@@ -39,6 +40,7 @@ export const SANDBOX_PROVIDER_CAPABILITIES: Record<
   vercel: vercelCapabilities,
   instabox: instaboxCapabilities,
   boxd: boxdCapabilities,
+  orble: orbleCapabilities,
   simulate: simulateCapabilities,
 };
 
@@ -76,6 +78,10 @@ export const SANDBOX_PROVIDER_DISPLAY: Record<
   boxd: {
     label: "Boxd",
     badgeClassName: "bg-emerald-700 text-white",
+  },
+  orble: {
+    label: "Orble",
+    badgeClassName: "bg-violet-700 text-white",
   },
   simulate: {
     label: "Simulated",
