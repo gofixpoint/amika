@@ -45,6 +45,7 @@ var SupportedSandboxProviders = map[string]bool{
 	"daytona":   true,
 	"e2b":       true,
 	"freestyle": true,
+	"gcp":       true,
 	"instabox":  true,
 	"orble":     true,
 	"runtime":   true,

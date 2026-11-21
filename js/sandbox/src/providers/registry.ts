@@ -33,6 +33,8 @@ import type { RuntimeConfig } from "./runtime/config";
 import runtimeProvider, { openRuntimeAdapter } from "./runtime/provider";
 import type { BoatConfig } from "./boat/config";
 import boatProvider, { openBoatAdapter } from "./boat/provider";
+import type { GcpConfig } from "./gcp/config";
+import gcpProvider, { openGcpAdapter } from "./gcp/provider";
 import type { SimulateConfig } from "./simulate/config";
 import simulateProvider, { openSimulateAdapter } from "./simulate/provider";
 import type { SandboxProvider, SnapshotIdResolver } from "./provider";
@@ -74,6 +76,7 @@ export interface SandboxProviderDeps {
   orble?: OrbleConfig | null;
   /** Absent means the same as `null`: not configured. */
   boat?: BoatConfig | null;
+  gcp?: GcpConfig | null;
   smol: SmolConfig | null;
   /** Absent means the same as `null`: not configured. */
   lume?: LumeConfig | null;
@@ -127,6 +130,8 @@ const BOAT_HINT =
   "Boat provider is not configured (set BOAT_ENABLED=true and its credentials)";
 const RUNTIME_HINT =
   "Runtime provider is not configured (set RUNTIME_ENABLED=true and its credentials)";
+const GCP_HINT =
+  "GCP provider is not configured (set GCP_ENABLED=true and its credentials)";
 const SIMULATE_HINT =
   "Simulate provider is not configured (set SIMULATE_ENABLED=true)";
 
@@ -236,6 +241,13 @@ const PROVIDERS = {
           requireConfig(deps.runtime ?? null, RUNTIME_HINT),
           id,
         ),
+      ),
+  },
+  gcp: {
+    create: (deps) => gcpProvider(requireConfig(deps.gcp ?? null, GCP_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openGcpAdapter(requireConfig(deps.gcp ?? null, GCP_HINT), id),
       ),
   },
   simulate: {

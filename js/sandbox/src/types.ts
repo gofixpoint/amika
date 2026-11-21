@@ -18,6 +18,7 @@ export const SANDBOX_PROVIDER_NAMES = [
   "orble",
   "runtime",
   "boat",
+  "gcp",
   "smol",
   "lume",
   "amika-hostd",
