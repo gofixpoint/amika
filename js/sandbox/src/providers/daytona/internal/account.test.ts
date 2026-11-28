@@ -22,7 +22,7 @@ vi.mock("@daytona/api-client", async (importOriginal) => {
   };
 });
 
-import { listDaytonaAccountSizes } from "./account";
+import { listDaytonaAccountRegions, listDaytonaAccountSizes } from "./account";
 
 const config: DaytonaConfig = {
   apiKey: "key",
@@ -186,5 +186,65 @@ describe("listDaytonaAccountSizes", () => {
 
     expect(sizes.map((s) => s.image)).toEqual(["a"]);
     expect(snapshotsApi.getAllSnapshots).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("listDaytonaAccountRegions", () => {
+  function serveRegions(...ids: string[]): void {
+    organizationsApi.listAvailableRegions.mockReset().mockResolvedValue({
+      data: ids.map((id) => ({ id, name: `${id}-name` })),
+    });
+  }
+
+  it("lists every region of the org, whatever the target, by id and name", async () => {
+    serveRegions("eu", "us");
+    serveSnapshots([snapshot({ regionIds: ["us"] })]);
+
+    await expect(
+      listDaytonaAccountRegions({ ...config, target: "eu" }),
+    ).resolves.toEqual({
+      regions: [
+        { id: "eu", name: "eu-name" },
+        { id: "us", name: "us-name" },
+      ],
+      defaultRegion: "us",
+    });
+  });
+
+  it("defaults to a region that can boot a general snapshot, over us", async () => {
+    serveRegions("us", "us-west-2");
+    serveSnapshots([snapshot({ regionIds: ["us-west-2"] })]);
+
+    const { defaultRegion } = await listDaytonaAccountRegions(config);
+
+    expect(defaultRegion).toBe("us-west-2");
+  });
+
+  it("does not count the org's own or other-class snapshots for the default", async () => {
+    serveRegions("eu", "us");
+    serveSnapshots([
+      snapshot({ general: false, regionIds: ["eu"] }),
+      snapshot({ sandboxClass: "container", regionIds: ["eu"] }),
+    ]);
+
+    const { defaultRegion } = await listDaytonaAccountRegions(config);
+
+    // No region boots a rig, so the preference alone decides.
+    expect(defaultRegion).toBe("us");
+  });
+
+  it("falls back to the first region, and to none for an org with none", async () => {
+    serveRegions("eu", "ap");
+    serveSnapshots([]);
+    await expect(listDaytonaAccountRegions(config)).resolves.toMatchObject({
+      defaultRegion: "eu",
+    });
+
+    serveRegions();
+    serveSnapshots([]);
+    await expect(listDaytonaAccountRegions(config)).resolves.toEqual({
+      regions: [],
+      defaultRegion: null,
+    });
   });
 });

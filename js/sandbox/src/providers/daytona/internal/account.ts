@@ -20,13 +20,17 @@ import {
   SandboxClass,
   SnapshotsApi,
   SnapshotState,
+  type Region,
   type SnapshotDto,
 } from "@daytona/api-client";
-import type { AccountSize } from "../../provider";
+import type { AccountRegions, AccountSize } from "../../provider";
 import type { DaytonaConfig } from "../config";
 
 /** Shorter than a create's timeouts: a caller waits on this to offer sizes. */
 const SIZES_TIMEOUT_MS = 10_000;
+
+/** Daytona's shared US region, the default when it can boot a rig. */
+const PREFERRED_REGION = "us";
 
 /** Daytona's largest page size for the snapshot list. */
 const SNAPSHOT_PAGE_LIMIT = 100;
@@ -42,14 +46,10 @@ export async function listDaytonaAccountSizes(
     listSnapshots(config),
     listCreateRegionIds(config),
   ]);
-  const sandboxClass = config.useVm
-    ? SandboxClass.LINUX_VM
-    : SandboxClass.CONTAINER;
   return snapshots
     .filter(
       (s) =>
-        s.state === SnapshotState.ACTIVE &&
-        (s.sandboxClass ?? SandboxClass.CONTAINER) === sandboxClass &&
+        isBootable(config, s) &&
         (s.regionIds ?? []).some((id) => regionIds.has(id)),
     )
     .map((s) => ({
@@ -63,6 +63,46 @@ export async function listDaytonaAccountSizes(
       (a, b) =>
         a.vcpus - b.vcpus || a.memoryGib - b.memoryGib || a.diskGib - b.diskGib,
     );
+}
+
+/**
+ * The regions the key's org may create sandboxes in, whatever the
+ * configured `target`, and the one to use when the caller names none: a
+ * region that serves one of Daytona's general snapshots of the configured
+ * class, since those boot on any org, with Daytona's shared `us` region
+ * first among them. With no such region, `us` if the org has it, else the
+ * first region Daytona lists.
+ */
+export async function listDaytonaAccountRegions(
+  config: DaytonaConfig,
+): Promise<AccountRegions> {
+  const [regions, snapshots] = await Promise.all([
+    listRegions(config),
+    listSnapshots(config),
+  ]);
+  const servesGeneral = new Set(
+    snapshots
+      .filter((s) => s.general && isBootable(config, s))
+      .flatMap((s) => s.regionIds ?? []),
+  );
+  const rank = (id: string): number =>
+    (servesGeneral.has(id) ? 0 : 2) + (id === PREFERRED_REGION ? 0 : 1);
+  const preferred = [...regions].sort((a, b) => rank(a.id) - rank(b.id))[0];
+  return {
+    regions: regions.map((r) => ({ id: r.id, name: r.name })),
+    defaultRegion: preferred?.id ?? null,
+  };
+}
+
+/** Whether a create can boot `s`: active, and of the configured class. */
+function isBootable(config: DaytonaConfig, s: SnapshotDto): boolean {
+  const sandboxClass = config.useVm
+    ? SandboxClass.LINUX_VM
+    : SandboxClass.CONTAINER;
+  return (
+    s.state === SnapshotState.ACTIVE &&
+    (s.sandboxClass ?? SandboxClass.CONTAINER) === sandboxClass
+  );
 }
 
 /** Every snapshot the org can see, its own and Daytona's general ones. */
@@ -92,14 +132,20 @@ async function listSnapshots(config: DaytonaConfig): Promise<SnapshotDto[]> {
 async function listCreateRegionIds(
   config: DaytonaConfig,
 ): Promise<Set<string>> {
-  const api = new OrganizationsApi(apiConfiguration(config));
-  const { data } = await api.listAvailableRegions(config.organizationId, {
-    timeout: SIZES_TIMEOUT_MS,
-  });
+  const data = await listRegions(config);
   const regions = config.target
     ? data.filter((r) => r.id === config.target || r.name === config.target)
     : data;
   return new Set(regions.map((r) => r.id));
+}
+
+/** Every region the org may create sandboxes in, as Daytona lists them. */
+async function listRegions(config: DaytonaConfig): Promise<Region[]> {
+  const api = new OrganizationsApi(apiConfiguration(config));
+  const { data } = await api.listAvailableRegions(config.organizationId, {
+    timeout: SIZES_TIMEOUT_MS,
+  });
+  return data;
 }
 
 /** The api-client auth the SDK uses: the key as a Bearer token. */

@@ -558,6 +558,24 @@ export interface AccountSize extends SandboxResources {
   imageOwner?: "provider" | "account";
 }
 
+/** A region the credentials in use may create sandboxes in. */
+export interface AccountRegion {
+  /** What a create names to land in this region. */
+  id: string;
+  /** The provider's name for it. */
+  name: string;
+}
+
+/** Where a new sandbox may go with the credentials in use. */
+export interface AccountRegions {
+  regions: AccountRegion[];
+  /**
+   * The id of the region to use when the caller names none, one of
+   * `regions`. Null when there are none.
+   */
+  defaultRegion: string | null;
+}
+
 /** What the credentials in use may do at the provider's account level. */
 export interface AccountCapability {
   /**
@@ -567,6 +585,11 @@ export interface AccountCapability {
    * sandbox class.
    */
   listSizes(): Promise<AccountSize[]>;
+  /**
+   * The regions a new sandbox may be created in with these credentials.
+   * Absent for a provider whose creates take no region.
+   */
+  listRegions?(): Promise<AccountRegions>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,6 +1064,12 @@ export interface AccountNamespace {
    * gets. Empty only when the account can boot nothing.
    */
   sizes(): Promise<readonly AccountSize[]>;
+  /**
+   * The regions a new sandbox may be created in with these credentials, as
+   * the provider reports them now. Null for a provider whose creates take no
+   * region.
+   */
+  regions(): Promise<AccountRegions | null>;
 }
 
 /**
