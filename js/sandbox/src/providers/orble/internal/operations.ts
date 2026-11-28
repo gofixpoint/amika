@@ -3,7 +3,8 @@
  * state.
  *
  * - **Id.** A box is addressed by its name, which create picks
- *   (`./names.ts`), so the provider sandbox id is the box name.
+ *   (`./names.ts`) with a random suffix of its own, so the provider
+ *   sandbox id is the box name.
  * - **Size.** Orble has three sizes: `s` (2 vCPU, 4 GiB), `m` (4/8), and
  *   `l` (8/16), each with a 64 GiB disk.
  * - **Run state.** Orble has no stop call, so `stop` powers the guest off
@@ -129,8 +130,8 @@ export async function createOrbleSandbox(
       timeoutMs: 5 * 60_000,
     });
   } catch (error) {
-    // A 4xx made no box. Anything else may have: we picked the name, so
-    // delete by it.
+    // A 4xx made no box. Anything else may have, and the name, with this
+    // create's own random suffix, can only be that box: delete by it.
     if (!(error instanceof OrbleApiError && error.status < 500)) {
       await deleteFailed();
     }

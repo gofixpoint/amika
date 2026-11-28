@@ -234,15 +234,18 @@ describe("sizes, states, names", () => {
 
   it("makes box names Orble's API takes: 2 to 32 of a-z, 0-9, -", () => {
     const valid = /^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/;
-    expect(orbleBoxName("rig-1")).toBe("rig-1");
+    expect(orbleBoxName("rig-1", "0123456789")).toBe("rig-1-0123456789");
     expect(orbleBoxName("My Rig--sbx_1")).toMatch(valid);
     expect(orbleBoxName("a")).toMatch(valid);
+    expect(orbleBoxName("--")).toMatch(/^amika-[0-9a-f]{10}$/);
     // The name Amika sends for a rig: `<rig>--<rig id>`.
     const rigName = "byoc-orble--baa2af16-13fc-42b7-9952-ead9bb55826e";
     expect(orbleBoxName(rigName)).toMatch(valid);
-    expect(orbleBoxName(rigName)).not.toBe(
-      orbleBoxName("byoc-orble--baa2af16-13fc-42b7-9952-ead9bb55826f"),
-    );
+    expect(orbleBoxName(rigName)).toMatch(/^byoc-orble-baa2af16-1-[0-9a-f]{10}$/);
+  });
+
+  it("gives every create its own box name, even for one Amika name", () => {
+    expect(orbleBoxName("rig-1")).not.toBe(orbleBoxName("rig-1"));
   });
 });
 
@@ -260,13 +263,50 @@ describe("createOrbleSandbox", () => {
       autoStopInterval: 0,
       services: [],
     });
-    expect(created.providerSandboxId).toBe("rig-1");
-    expect(calls[0].body).toEqual({ name: "rig-1", size: "s" });
+    expect(created.providerSandboxId).toMatch(/^rig-1-[0-9a-f]{10}$/);
+    expect(calls[0].body).toEqual({
+      name: created.providerSandboxId,
+      size: "s",
+    });
     expect(calls[1]).toMatchObject({
       method: "PATCH",
       body: { keep_awake: true },
     });
     expect((calls[2].body as { command: string }).command).toContain("useradd");
+  });
+});
+
+describe("createOrbleSandbox after a lost answer", () => {
+  it("deletes only the box this create named", async () => {
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        const call = {
+          method: init.method ?? "GET",
+          url,
+          body: init.body ? JSON.parse(String(init.body)) : undefined,
+        };
+        calls.push(call);
+        if (call.method === "POST" && url.endsWith("/boxes")) {
+          throw new TypeError("fetch failed");
+        }
+        return new Response("{}");
+      }),
+    );
+    await expect(
+      createOrbleSandbox(ctx, CONFIG, {
+        name: "rig-1",
+        snapshot: "debian-13",
+        services: [],
+      }),
+    ).rejects.toThrow(/fetch failed/);
+    const sent = (calls[0].body as { name: string }).name;
+    const deleted = calls.filter((c) => c.method === "DELETE");
+    expect(deleted).toHaveLength(1);
+    // The random name this create sent, never the bare Amika name.
+    expect(deleted[0].url).toMatch(new RegExp(`/boxes/${sent}$`));
+    expect(sent).not.toBe("rig-1");
   });
 });
 
