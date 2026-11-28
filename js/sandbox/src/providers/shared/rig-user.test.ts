@@ -197,7 +197,8 @@ describe("command lines", () => {
     const script = ensureRigUserScript();
     expect(script).toContain("--home-dir '/home/amika'");
     expect(script).toContain("/etc/sudoers.d/90-amika");
-    expect(script).toMatch(/if ! id -u 'amika'/);
+    // Read from the file: a catch-all name service answers `id amika`.
+    expect(script).toContain("if ! grep -q '^amika:' /etc/passwd");
     // Unlocked: amikad's sshd has no PAM and refuses a locked account.
     expect(script).toContain("--password '*'");
     // Command lines carry secrets, so sudo must not log them.
