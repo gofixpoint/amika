@@ -233,6 +233,20 @@ describe("listDaytonaAccountRegions", () => {
     expect(defaultRegion).toBe("us");
   });
 
+  it("prefers us by name too", async () => {
+    organizationsApi.listAvailableRegions.mockReset().mockResolvedValue({
+      data: [
+        { id: "r-1", name: "eu" },
+        { id: "r-2", name: "us" },
+      ],
+    });
+    serveSnapshots([]);
+
+    const { defaultRegion } = await listDaytonaAccountRegions(config);
+
+    expect(defaultRegion).toBe("r-2");
+  });
+
   it("falls back to the first region, and to none for an org with none", async () => {
     serveRegions("eu", "ap");
     serveSnapshots([]);

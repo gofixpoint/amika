@@ -85,9 +85,11 @@ export async function listDaytonaAccountRegions(
       .filter((s) => s.general && isBootable(config, s))
       .flatMap((s) => s.regionIds ?? []),
   );
-  const rank = (id: string): number =>
-    (servesGeneral.has(id) ? 0 : 2) + (id === PREFERRED_REGION ? 0 : 1);
-  const preferred = [...regions].sort((a, b) => rank(a.id) - rank(b.id))[0];
+  // `target` names a region by id or name, so the preference matches either.
+  const rank = (r: Region): number =>
+    (servesGeneral.has(r.id) ? 0 : 2) +
+    (r.id === PREFERRED_REGION || r.name === PREFERRED_REGION ? 0 : 1);
+  const preferred = [...regions].sort((a, b) => rank(a) - rank(b))[0];
   return {
     regions: regions.map((r) => ({ id: r.id, name: r.name })),
     defaultRegion: preferred?.id ?? null,
