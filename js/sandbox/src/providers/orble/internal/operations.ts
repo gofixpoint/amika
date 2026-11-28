@@ -26,6 +26,7 @@ import type {
   SandboxExecResult,
   SandboxResources,
 } from "../../provider";
+import { SandboxLeftBehindError } from "../../provider";
 import { rigUserOps } from "../../shared/rig-user";
 import type { OrbleConfig } from "../config";
 import {
@@ -97,7 +98,11 @@ export function orbleSizeFor(resources: SandboxResources): string {
   return match.size;
 }
 
-/** Create a box and make the `amika` user. A box that fails is deleted. */
+/**
+ * Create a box and make the `amika` user. A box that fails is deleted.
+ * When the create may have left a box that could not be deleted for sure,
+ * it throws {@link SandboxLeftBehindError} with the box's name.
+ */
 export async function createOrbleSandbox(
   ctx: SandboxCtx,
   config: OrbleConfig,
@@ -115,13 +120,25 @@ export async function createOrbleSandbox(
     { name: input.name, orbleName: name, size: body.size },
     "Creating Orble box",
   );
-  const deleteFailed = () =>
-    deleteOrbleSandbox(config, name).catch((cleanup: unknown) =>
+  /**
+   * Delete the box this create named, and say whether it is surely gone.
+   * A 404 says so only when `made`: after a create that went unanswered,
+   * it may just mean Orble has not made the box yet.
+   */
+  const deletedBox = async (made: boolean): Promise<boolean> => {
+    try {
+      const res = await send(config, "DELETE", boxPath(name));
+      await res.body?.cancel();
+      return true;
+    } catch (cleanup) {
+      if (made && isNotFound(cleanup)) return true;
       ctx.logger.warn(
         { err: cleanup, box: name },
         "Could not delete a failed Orble box",
-      ),
-    );
+      );
+      return false;
+    }
+  };
 
   try {
     // Create returns once the box runs.
@@ -132,10 +149,9 @@ export async function createOrbleSandbox(
   } catch (error) {
     // A 4xx made no box. Anything else may have, and the name, with this
     // create's own random suffix, can only be that box: delete by it.
-    if (!(error instanceof OrbleApiError && error.status < 500)) {
-      await deleteFailed();
-    }
-    throw error;
+    if (error instanceof OrbleApiError && error.status < 500) throw error;
+    if (await deletedBox(false)) throw error;
+    throw new SandboxLeftBehindError(name, error);
   }
   try {
     if (input.autoStopInterval === 0) await setKeepAwake(config, name, true);
@@ -143,8 +159,9 @@ export async function createOrbleSandbox(
       rigUserOps(orbleShell(config, name)).ensureRigUser(),
     );
   } catch (error) {
-    await deleteFailed();
-    throw error;
+    // Create answered, so the box was made: a 404 means it is gone.
+    if (await deletedBox(true)) throw error;
+    throw new SandboxLeftBehindError(name, error);
   }
   return {
     provider: "orble",
