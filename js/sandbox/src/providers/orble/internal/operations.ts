@@ -38,8 +38,31 @@ import {
 import { orbleBoxName } from "./names";
 import { orbleShell, runOrbleScript } from "./shell";
 
-/** How long `stop` waits for Orble to report a powered-off box stopped. */
-const STOP_TIMEOUT_MS = 3 * 60_000;
+/**
+ * How long `stop` waits for Orble to report a powered-off box stopped:
+ * under Orble's idle suspend, about 100 seconds, which would leave the box
+ * `suspended` instead. A power-off took about 35 seconds in testing.
+ */
+const STOP_WAIT_MS = 90_000;
+
+/** How many times `stop` powers the box off before it gives up. */
+const STOP_ATTEMPTS = 2;
+
+/**
+ * Flush the disk, then power the guest off two seconds later from a new
+ * session, outside this command's process tree, so the command returns
+ * before the guest goes. Orble's guest does not run systemd as init, so
+ * `systemd-run` is no option. The checks first make a missing `poweroff`,
+ * `setsid`, or passwordless `sudo` fail the command.
+ */
+const POWER_OFF_SCRIPT = [
+  "set -e",
+  "command -v poweroff >/dev/null",
+  "command -v setsid >/dev/null",
+  "sudo -n true",
+  "sync",
+  `sudo -n setsid sh -c 'sleep 2; poweroff' </dev/null >/dev/null 2>&1 &`,
+].join("\n");
 
 /** How often `stop` reads the box's state while it waits. */
 const STOP_POLL_MS = 2_000;
@@ -193,9 +216,13 @@ export async function startOrbleSandbox(
 /**
  * Power a box off and wait until Orble reports it `stopped`. Orble has no
  * stop call, only suspend, which keeps memory and programs, so the guest
- * shuts itself down: after a `sync`, a detached `poweroff`, so the command
- * returns before the guest goes. A sleeping box is woken first, as the
- * command would wake it anyway.
+ * shuts itself down: after a `sync`, a `poweroff` a moment later from its
+ * own session (`POWER_OFF_SCRIPT`), so the command returns first. The
+ * command wakes a sleeping box.
+ *
+ * Orble suspends an idle box after about 100 seconds, so each wait stays
+ * under that. A box that has not stopped by then gets the power-off once
+ * more before `stop` gives up.
  */
 export async function stopOrbleSandbox(
   config: OrbleConfig,
@@ -204,32 +231,26 @@ export async function stopOrbleSandbox(
   const box = await getOrbleBox(config, name);
   if (!box) throw new Error(`Orble box ${name} does not exist`);
   if (box.state === "stopped") return;
-  if (box.state !== "running") {
-    await requestJson(config, boxSchema, "POST", boxPath(name, "/resume"), {
-      timeoutMs: 5 * 60_000,
-    });
-  }
-  const shutdown = await runOrbleScript(
-    config,
-    name,
-    "sync; (sleep 1; sudo -n poweroff) >/dev/null 2>&1 &",
-  );
-  if (shutdown.exitCode !== 0) {
-    throw new Error(
-      `Could not power off Orble box ${name}: ${shutdown.stderr.trim() || shutdown.stdout.trim()}`,
-    );
-  }
-  const deadline = Date.now() + STOP_TIMEOUT_MS;
-  for (;;) {
-    const state = (await getOrbleBox(config, name))?.state;
-    if (state === "stopped") return;
-    if (Date.now() >= deadline) {
+  let state: string | undefined = box.state;
+  for (let attempt = 1; attempt <= STOP_ATTEMPTS; attempt++) {
+    const shutdown = await runOrbleScript(config, name, POWER_OFF_SCRIPT);
+    if (shutdown.exitCode !== 0) {
       throw new Error(
-        `Orble box ${name} did not stop in time (state ${state ?? "gone"})`,
+        `Could not power off Orble box ${name}: ${shutdown.stderr.trim() || shutdown.stdout.trim()}`,
       );
     }
-    await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
+    const deadline = Date.now() + STOP_WAIT_MS;
+    for (;;) {
+      state = (await getOrbleBox(config, name))?.state;
+      if (state === "stopped") return;
+      if (state === undefined) {
+        throw new Error(`Orble box ${name} went away while stopping`);
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
+    }
   }
+  throw new Error(`Orble box ${name} did not stop in time (state ${state})`);
 }
 
 export async function getOrbleSandboxState(

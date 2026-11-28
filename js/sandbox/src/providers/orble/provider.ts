@@ -6,8 +6,9 @@
  *   snapshots.
  * - Orble logs in as `agent`. Commands and files run as the `amika` rig
  *   user, home `/home/amika`, through `sudo` (`../shared/rig-user.ts`).
- * - `stop` suspends the box and `start` resumes it. Orble also suspends an
- *   idle box, and any command wakes it.
+ * - `stop` powers the guest off and waits until Orble reports the box
+ *   `stopped`; `start` resumes it, which boots a stopped box. Orble also
+ *   suspends an idle box, keeping its memory, and any command wakes it.
  * - One command runs at most 10 minutes, and keeps the last 64 KiB of each
  *   stream (Orble limits).
  */

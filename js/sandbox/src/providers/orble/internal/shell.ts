@@ -77,9 +77,12 @@ export async function runOrbleScript(
     if (Date.now() >= deadline) {
       throw new Error(`Orble command job ${res.job} did not end in time`);
     }
+    // Polling a job only reads it, so a dropped connection is retried.
+    // The first request above starts the command and is never resent.
     res = await requestJson(config, execResponseSchema, "POST", path, {
       json: { job: res.job },
       timeoutMs: EXEC_REQUEST_TIMEOUT_MS,
+      repeatable: true,
     });
   }
   return {
@@ -110,19 +113,28 @@ async function stageOrbleFile(
   }
   const parts: string[] = [];
   for (let offset = 0; offset < content.byteLength; offset += MAX_WRITE_BYTES) {
-    const part = `${path}.part-${String(parts.length).padStart(4, "0")}`;
-    await put(part, content.subarray(offset, offset + MAX_WRITE_BYTES));
-    parts.push(part);
+    parts.push(`${path}.part-${String(parts.length).padStart(4, "0")}`);
   }
   const quoted = parts.map(shellQuote).join(" ");
-  const joined = await runOrbleScript(
-    config,
-    boxName,
-    `set -e; cat ${quoted} > ${shellQuote(path)}; rm -f ${quoted}`,
-  );
-  if (joined.exitCode !== 0) {
-    throw new Error(
-      `Could not join the parts of ${path}: ${joined.stderr.trim() || joined.stdout.trim()}`,
+  try {
+    for (const [i, part] of parts.entries()) {
+      const offset = i * MAX_WRITE_BYTES;
+      await put(part, content.subarray(offset, offset + MAX_WRITE_BYTES));
+    }
+    const joined = await runOrbleScript(
+      config,
+      boxName,
+      `set -e; cat ${quoted} > ${shellQuote(path)}`,
+    );
+    if (joined.exitCode !== 0) {
+      throw new Error(
+        `Could not join the parts of ${path}: ${joined.stderr.trim() || joined.stdout.trim()}`,
+      );
+    }
+  } finally {
+    // The parts go whether the join ran or a part failed on the way.
+    await runOrbleScript(config, boxName, `rm -f ${quoted}`).catch(
+      () => undefined,
     );
   }
 }

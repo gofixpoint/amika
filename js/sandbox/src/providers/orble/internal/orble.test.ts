@@ -62,6 +62,35 @@ describe("runOrbleScript", () => {
     expect(calls[1].body).toEqual({ job: "j1" });
   });
 
+  it("retries a job poll that loses its connection, never the start", async () => {
+    vi.useFakeTimers();
+    try {
+      const answers: Array<unknown> = [
+        { running: true, job: "j1" },
+        "drop",
+        { exit_code: 0, stdout: "ok", stderr: "" },
+      ];
+      const bodies: unknown[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string, init: RequestInit) => {
+          bodies.push(JSON.parse(String(init.body)));
+          const next = answers.shift();
+          if (next === "drop") throw new TypeError("fetch failed");
+          return new Response(JSON.stringify(next));
+        }),
+      );
+      const ran = runOrbleScript(CONFIG, "b", "sleep 60");
+      await vi.runAllTimersAsync();
+      expect((await ran).stdout).toBe("ok");
+      // Started once; the poll was sent again after the dropped connection.
+      expect(bodies.filter((b) => "command" in (b as object))).toHaveLength(1);
+      expect(bodies.filter((b) => "job" in (b as object))).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reports a timed-out command as 124", async () => {
     stubFetch(() => ({ exit_code: 124, timed_out: true }));
     expect((await runOrbleScript(CONFIG, "b", "sleep 999")).exitCode).toBe(124);
@@ -225,9 +254,9 @@ describe("stop", () => {
       await vi.runAllTimersAsync();
       await stopped;
       const exec = calls.find((c) => c.url.endsWith("/exec"));
-      expect((exec?.body as { command: string }).command).toContain(
-        "sudo -n poweroff",
-      );
+      const command = (exec?.body as { command: string }).command;
+      expect(command).toContain("sudo -n setsid sh -c");
+      expect(command).toContain("sleep 2; poweroff");
       // No suspend: that would keep memory and programs.
       expect(calls.some((c) => c.url.endsWith("/suspend"))).toBe(false);
     } finally {
@@ -235,20 +264,52 @@ describe("stop", () => {
     }
   });
 
-  it("wakes a suspended box before powering it off", async () => {
+  it("powers off a suspended box with no resume call; the command wakes it", async () => {
     vi.useFakeTimers();
     try {
       const calls = boxIn("suspended", "stopped");
       const stopped = stopOrbleSandbox(CONFIG, "b");
       await vi.runAllTimersAsync();
       await stopped;
-      const order = calls
+      const posts = calls
         .filter((c) => c.method === "POST")
         .map((c) => new URL(c.url).pathname.split("/").pop());
-      expect(order).toEqual(["resume", "exec"]);
+      expect(posts).toEqual(["exec"]);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("powers off once more when the first wait ends unstopped", async () => {
+    vi.useFakeTimers();
+    try {
+      // Running through the first 90 s wait, then stopped.
+      let reads = 0;
+      const calls = stubFetch((call) => {
+        if (call.method === "GET") {
+          reads += 1;
+          return { name: "b", state: reads > 50 ? "stopped" : "suspended" };
+        }
+        return { exit_code: 0 };
+      });
+      const stopped = stopOrbleSandbox(CONFIG, "b");
+      await vi.runAllTimersAsync();
+      await stopped;
+      expect(calls.filter((c) => c.url.endsWith("/exec"))).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails when the power-off cannot be queued", async () => {
+    stubFetch((call) =>
+      call.method === "GET"
+        ? { name: "b", state: "running" }
+        : { exit_code: 1, stderr: "sudo: a password is required" },
+    );
+    await expect(stopOrbleSandbox(CONFIG, "b")).rejects.toThrow(
+      /a password is required/,
+    );
   });
 
   it("does nothing to a stopped box", async () => {

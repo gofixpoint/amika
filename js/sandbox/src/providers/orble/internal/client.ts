@@ -39,6 +39,11 @@ export interface SendOptions {
   query?: Record<string, string | undefined>;
   /** Request timeout. Default {@link REQUEST_TIMEOUT_MS}. */
   timeoutMs?: number;
+  /**
+   * Retry a network failure even for a method that is not repeatable in
+   * general, for a request that is safe to send twice (polling a job).
+   */
+  repeatable?: boolean;
 }
 
 const REPEATABLE_METHODS = new Set(["GET", "HEAD", "PUT", "DELETE"]);
@@ -87,7 +92,8 @@ export async function send(
         signal: AbortSignal.timeout(opts.timeoutMs ?? REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
-      if (!REPEATABLE_METHODS.has(method) || attempt >= MAX_ATTEMPTS) {
+      const repeatable = opts.repeatable ?? REPEATABLE_METHODS.has(method);
+      if (!repeatable || attempt >= MAX_ATTEMPTS) {
         throw error;
       }
       await sleep(1000 * 2 ** (attempt - 1));
