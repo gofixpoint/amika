@@ -430,6 +430,32 @@ describe("createOrbleSandbox when the clean-up cannot finish", () => {
   });
 });
 
+describe("createOrbleSandbox after a made box fails setup", () => {
+  it("takes a 404 from its delete as gone, not left behind", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        if (init.method === "DELETE") {
+          return new Response("{}", { status: 404 });
+        }
+        if ((init.body as string | undefined)?.includes("useradd")) {
+          return new Response(
+            JSON.stringify({ exit_code: 1, stderr: "useradd failed" }),
+          );
+        }
+        return new Response(JSON.stringify({ name: "x", state: "running" }));
+      }),
+    );
+    const err = await createOrbleSandbox(ctx, CONFIG, {
+      name: "rig-1",
+      snapshot: "debian-13",
+      services: [],
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(leftBehindSandboxId(err)).toBeNull();
+  });
+});
+
 describe("leftBehindSandboxId", () => {
   it("finds the id through wrappers that keep the cause", () => {
     const inner = new SandboxLeftBehindError("box-1", new Error("lost"));

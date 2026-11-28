@@ -121,16 +121,17 @@ export async function createOrbleSandbox(
     "Creating Orble box",
   );
   /**
-   * Delete the box this create named. True when Orble deleted it; false
-   * when the delete failed, or Orble had no such box, which after a create
-   * that went unanswered may only mean Orble has not made it yet.
+   * Delete the box this create named, and say whether it is surely gone.
+   * A 404 says so only when `made`: after a create that went unanswered,
+   * it may just mean Orble has not made the box yet.
    */
-  const deleteFailed = async (): Promise<boolean> => {
+  const deletedBox = async (made: boolean): Promise<boolean> => {
     try {
       const res = await send(config, "DELETE", boxPath(name));
       await res.body?.cancel();
       return true;
     } catch (cleanup) {
+      if (made && isNotFound(cleanup)) return true;
       ctx.logger.warn(
         { err: cleanup, box: name },
         "Could not delete a failed Orble box",
@@ -149,7 +150,7 @@ export async function createOrbleSandbox(
     // A 4xx made no box. Anything else may have, and the name, with this
     // create's own random suffix, can only be that box: delete by it.
     if (error instanceof OrbleApiError && error.status < 500) throw error;
-    if (await deleteFailed()) throw error;
+    if (await deletedBox(false)) throw error;
     throw new SandboxLeftBehindError(name, error);
   }
   try {
@@ -158,7 +159,8 @@ export async function createOrbleSandbox(
       rigUserOps(orbleShell(config, name)).ensureRigUser(),
     );
   } catch (error) {
-    if (await deleteFailed()) throw error;
+    // Create answered, so the box was made: a 404 means it is gone.
+    if (await deletedBox(true)) throw error;
     throw new SandboxLeftBehindError(name, error);
   }
   return {
