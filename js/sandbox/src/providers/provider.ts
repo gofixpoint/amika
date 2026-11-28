@@ -543,13 +543,53 @@ export interface DockerRegistryCapability {
   deleteRegistry(registryId: string): Promise<void>;
 }
 
+/** One size a new sandbox may have with the credentials in use. */
+export interface AccountSize extends SandboxResources {
+  /**
+   * The provider image that boots a sandbox of this size, where the image
+   * fixes the size (Daytona: a create from a snapshot cannot set
+   * resources). Absent where a create sets the size itself.
+   */
+  image?: string;
+  /**
+   * Who made `image`: the provider, which publishes it to every account,
+   * or the account itself. Absent when there is no `image`.
+   */
+  imageOwner?: "provider" | "account";
+}
+
+/** A region the credentials in use may create sandboxes in. */
+export interface AccountRegion {
+  /** What a create names to land in this region. */
+  id: string;
+  /** The provider's name for it. */
+  name: string;
+}
+
+/** Where a new sandbox may go with the credentials in use. */
+export interface AccountRegions {
+  regions: AccountRegion[];
+  /**
+   * The id of the region to use when the caller names none, one of
+   * `regions`. Null when there are none.
+   */
+  defaultRegion: string | null;
+}
+
 /** What the credentials in use may do at the provider's account level. */
 export interface AccountCapability {
   /**
    * The sizes a new sandbox may have with these credentials, the size a
-   * create naming none gets first. Never empty.
+   * create naming none gets first. Empty only when the account can boot
+   * nothing, for example a Daytona org with no usable snapshot of its
+   * sandbox class.
    */
-  listSizes(): Promise<SandboxResources[]>;
+  listSizes(): Promise<AccountSize[]>;
+  /**
+   * The regions a new sandbox may be created in with these credentials.
+   * Absent for a provider whose creates take no region.
+   */
+  listRegions?(): Promise<AccountRegions>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,9 +1061,15 @@ export interface AccountNamespace {
   /**
    * The sizes a new sandbox may have with these credentials, as the
    * provider reports them now. The first is the size a create naming none
-   * gets. Never empty.
+   * gets. Empty only when the account can boot nothing.
    */
-  sizes(): Promise<readonly SandboxResources[]>;
+  sizes(): Promise<readonly AccountSize[]>;
+  /**
+   * The regions a new sandbox may be created in with these credentials, as
+   * the provider reports them now. Null for a provider whose creates take no
+   * region.
+   */
+  regions(): Promise<AccountRegions | null>;
 }
 
 /**

@@ -42,6 +42,10 @@ import {
   getDaytonaDockerRegistry,
   listDaytonaDockerRegistries,
 } from "./internal/docker-registry";
+import {
+  listDaytonaAccountRegions,
+  listDaytonaAccountSizes,
+} from "./internal/account";
 
 // Provider-root re-exports of the server-side surface the registry wires up.
 // The implementations live in `internal/`; routing them through `provider.ts`
@@ -121,6 +125,11 @@ export default defineProvider(daytonaCapabilities, (config: DaytonaConfig) => ({
       return { providerSnapshotId: null };
     },
     isEnvScrubbable: (id) => isSandboxEnvScrubbable(config, id),
+  },
+
+  account: {
+    listSizes: () => listDaytonaAccountSizes(config),
+    listRegions: () => listDaytonaAccountRegions(config),
   },
 
   dockerRegistries: {
