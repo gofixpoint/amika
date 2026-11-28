@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SandboxCtx } from "../../../logger";
+import { leftBehindSandboxId, SandboxLeftBehindError } from "../../provider";
 import { orbleBoxName } from "./names";
 import {
   createOrbleSandbox,
@@ -353,6 +354,89 @@ describe("createOrbleSandbox after a lost answer", () => {
     const deleted = calls.filter((c) => c.method === "DELETE");
     expect(deleted).toHaveLength(1);
     expect(deleted[0].url).toMatch(new RegExp(`/boxes/${sent}$`));
+  });
+});
+
+describe("createOrbleSandbox when the clean-up cannot finish", () => {
+  /** Lose create's answer, then answer the clean-up DELETE with `del`. */
+  function loseCreate(del: () => Response) {
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({
+          method: init.method ?? "GET",
+          url,
+          body: init.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        if (init.method === "POST") throw new TypeError("fetch failed");
+        return del();
+      }),
+    );
+    return calls;
+  }
+  const create = () =>
+    createOrbleSandbox(ctx, CONFIG, {
+      name: "rig-1",
+      snapshot: "debian-13",
+      services: [],
+    });
+
+  it.each([
+    ["the delete fails", () => new Response("down", { status: 503 })],
+    // Orble may not have made the box yet; it may still appear.
+    ["Orble has no such box yet", () => new Response("{}", { status: 404 })],
+  ])("names the box it may have left when %s", async (_label, del) => {
+    vi.useFakeTimers();
+    try {
+      const calls = loseCreate(del);
+      const failed = create().catch((err: unknown) => err);
+      await vi.runAllTimersAsync();
+      const err = await failed;
+      expect(err).toBeInstanceOf(SandboxLeftBehindError);
+      const sent = (calls[0].body as { name: string }).name;
+      expect((err as SandboxLeftBehindError).providerSandboxId).toBe(sent);
+      // The create's own error, kept as the cause and the message.
+      expect((err as Error).message).toBe("fetch failed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("names a box it made when the rig user and the delete both fail", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: string, init: RequestInit) => {
+          if (init.method === "DELETE") {
+            return new Response("down", { status: 503 });
+          }
+          if ((init.body as string | undefined)?.includes("useradd")) {
+            return new Response(
+              JSON.stringify({ exit_code: 1, stderr: "useradd failed" }),
+            );
+          }
+          return new Response(JSON.stringify({ name: "x", state: "running" }));
+        }),
+      );
+      const failed = create().catch((err: unknown) => err);
+      await vi.runAllTimersAsync();
+      const err = await failed;
+      expect(leftBehindSandboxId(err)).toMatch(/^rig-1-[0-9a-f]{10}$/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("leftBehindSandboxId", () => {
+  it("finds the id through wrappers that keep the cause", () => {
+    const inner = new SandboxLeftBehindError("box-1", new Error("lost"));
+    const wrapped = new Error("orble create: lost", { cause: inner });
+    expect(leftBehindSandboxId(wrapped)).toBe("box-1");
+    expect(leftBehindSandboxId(new Error("plain"))).toBeNull();
+    expect(leftBehindSandboxId(undefined)).toBeNull();
   });
 });
 

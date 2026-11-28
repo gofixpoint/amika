@@ -25,7 +25,10 @@ or the name of a snapshot in the account.
 - **Id.** A box is addressed by its name, which create picks
   (`internal/names.ts`), so the provider sandbox id is the box name. Each
   create adds a random suffix, so a box whose create answer was lost can
-  be found and deleted by name without touching another box.
+  be found and deleted by name without touching another box. When that
+  delete fails, or Orble has no such box yet, create throws
+  `SandboxLeftBehindError` with the name, so the caller can delete it
+  later.
 - **User and home.** Orble logs in as `agent`. Create makes the `amika` rig
   user (home `/home/amika`, passwordless `sudo`) before it returns.
   Commands run as `amika` through `sudo`, and files go through a staging

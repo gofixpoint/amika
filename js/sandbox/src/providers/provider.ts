@@ -38,6 +38,46 @@ export class SandboxProviderUnsupportedError extends Error {
 }
 
 /**
+ * Raised by a create that failed after the provider may have made the
+ * sandbox, when the create could not make sure it is gone: its clean-up
+ * delete failed, or the provider could not yet say. `providerSandboxId`
+ * names that sandbox, so the caller can keep the id and delete it later
+ * instead of leaving it running in the account. `cause` is the create's
+ * own error, whose message this one repeats.
+ */
+export class SandboxLeftBehindError extends Error {
+  readonly providerSandboxId: string;
+  constructor(providerSandboxId: string, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "SandboxLeftBehindError";
+    this.providerSandboxId = providerSandboxId;
+  }
+}
+
+/**
+ * The provider id a failed create left behind
+ * ({@link SandboxLeftBehindError}), found anywhere on `error`'s `cause`
+ * chain, as wrappers such as step context keep the original as the cause.
+ * Null when there is none.
+ */
+export function leftBehindSandboxId(error: unknown): string | null {
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 10; depth++) {
+    if (
+      current instanceof SandboxLeftBehindError ||
+      (current instanceof Error &&
+        current.name === "SandboxLeftBehindError" &&
+        typeof (current as { providerSandboxId?: unknown })
+          .providerSandboxId === "string")
+    ) {
+      return (current as SandboxLeftBehindError).providerSandboxId;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+/**
  * Raised when a capped file read finds more than its `maxBytes`. The read
  * stops at the cap, so a huge file, or a device like `/dev/zero` that never
  * ends, costs at most `maxBytes + 1` bytes of memory.
