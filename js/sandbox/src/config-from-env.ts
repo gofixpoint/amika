@@ -27,6 +27,7 @@ import type { FreestyleConfig } from "./providers/freestyle/config";
 import type { VercelConfig } from "./providers/vercel/config";
 import type { InstaboxConfig } from "./providers/instabox/config";
 import type { BoxdConfig } from "./providers/boxd/config";
+import type { OrbleConfig } from "./providers/orble/config";
 import type { SimulateConfig } from "./providers/simulate/config";
 
 /** The provider config slices a caller supplies to the registry. */
@@ -39,6 +40,8 @@ export interface SandboxProviderConfigs {
   instabox?: InstaboxConfig | null;
   /** Absent means the same as `null`: not configured. */
   boxd?: BoxdConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  orble?: OrbleConfig | null;
   smol: SmolConfig | null;
   /** Absent means the same as `null`: not configured. */
   lume?: LumeConfig | null;
@@ -94,7 +97,7 @@ function hostdSecretKey(env: Env): string {
 /**
  * Read the provider config slices from `env` (defaults to `process.env`).
  *
- * Daytona is always configured (this contract requires its key). E2B/Freestyle/Vercel/Instabox/Boxd/Smol/Lume/AmikaHostd/Simulate are
+ * Daytona is always configured (this contract requires its key). E2B/Freestyle/Vercel/Instabox/Boxd/Orble/Smol/Lume/AmikaHostd/Simulate are
  * gated on their `*_ENABLED` variables being exactly `true` and are
  * `null` otherwise. `ENABLE_DAYTONA_VM` and `ENABLE_DAYTONA_WEBSOCKET` (lenient
  * `1`/`true`/`on`) set `daytona.useVm` and `daytona.useWebSocket`;
@@ -150,6 +153,10 @@ export function sandboxProviderConfigsFromEnv(
     ? { apiKey: required(env, "BOXD_API_KEY"), apiUrl: env.BOXD_API_URL }
     : null;
 
+  const orble: OrbleConfig | null = isEnabled(env.ORBLE_ENABLED)
+    ? { apiKey: required(env, "ORBLE_API_KEY"), apiUrl: env.ORBLE_API_URL }
+    : null;
+
   const smol: SmolConfig | null = isEnabled(env.SMOL_ENABLED)
     ? { apiUrl: env.SMOL_API_URL, network: parseBooleanLike(env.SMOL_NETWORK) }
     : null;
@@ -183,6 +190,7 @@ export function sandboxProviderConfigsFromEnv(
     vercel,
     instabox,
     boxd,
+    orble,
     smol,
     lume,
     amikaHostd,

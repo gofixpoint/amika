@@ -193,14 +193,30 @@ export function rigUserOps(shell: VendorShell): RigUserOps {
  * The password is `*`, which no password matches. A bare `useradd` leaves
  * `!`, a locked account, and amikad's sshd runs without PAM, so OpenSSH
  * refuses a locked account's key too: SSH and the web terminal would fail.
+ *
+ * Some images answer every name: Orble's `libnss_anyuser` maps any user to
+ * its own login user, so `id amika` succeeds with no `amika` at all, and
+ * `useradd` refuses because the name "already exists". So when `/etc/passwd`
+ * lacks `amika` but the name resolves to the login user running the script,
+ * the script limits the name service to `/etc` files while it adds the
+ * user, then puts it back; files come first, so the real `amika` wins
+ * after. An `amika` from another name service (another uid) is used as is.
  */
 export function ensureRigUserScript(): string {
   const user = shellQuote(RIG_USER);
   const home = shellQuote(RIG_USER_HOME);
+  const nss = "/etc/nsswitch.conf";
+  const nssSaved = "/etc/nsswitch.conf.amika-saved";
   return [
     "set -eu",
+    `useradd_amika() { sudo -n useradd --create-home --user-group --home-dir ${home} --shell /bin/bash --password '*' ${user}; }`,
     `if ! id -u ${user} >/dev/null 2>&1; then`,
-    `  sudo -n useradd --create-home --user-group --home-dir ${home} --shell /bin/bash --password '*' ${user}`,
+    "  useradd_amika",
+    `elif ! grep -q ${shellQuote(`^${RIG_USER}:`)} /etc/passwd && [ "$(id -u ${user})" = "$(id -u)" ] && [ -f ${nss} ]; then`,
+    `  sudo -n cp -p ${nss} ${nssSaved}`,
+    `  trap 'sudo -n mv -f ${nssSaved} ${nss}' EXIT`,
+    `  sudo -n sed -i -E 's/^(passwd|group|shadow):.*/\\1: files/' ${nss}`,
+    "  useradd_amika",
     "fi",
     `echo ${shellQuote(`${RIG_USER} ALL=(ALL) NOPASSWD:ALL`)} | sudo -n tee /etc/sudoers.d/90-amika >/dev/null`,
     "sudo -n chmod 0440 /etc/sudoers.d/90-amika",

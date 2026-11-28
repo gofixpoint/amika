@@ -15,6 +15,7 @@ export const SANDBOX_PROVIDER_NAMES = [
   "vercel",
   "instabox",
   "boxd",
+  "orble",
   "smol",
   "lume",
   "amika-hostd",

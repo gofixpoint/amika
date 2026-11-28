@@ -45,6 +45,7 @@ var SupportedSandboxProviders = map[string]bool{
 	"e2b":       true,
 	"freestyle": true,
 	"instabox":  true,
+	"orble":     true,
 	"vercel":    true,
 }
 

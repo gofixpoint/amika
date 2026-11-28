@@ -27,6 +27,8 @@ import type { InstaboxConfig } from "./instabox/config";
 import instaboxProvider, { openInstaboxAdapter } from "./instabox/provider";
 import type { BoxdConfig } from "./boxd/config";
 import boxdProvider, { openBoxdAdapter } from "./boxd/provider";
+import type { OrbleConfig } from "./orble/config";
+import orbleProvider, { openOrbleAdapter } from "./orble/provider";
 import type { SimulateConfig } from "./simulate/config";
 import simulateProvider, { openSimulateAdapter } from "./simulate/provider";
 import type { SandboxProvider, SnapshotIdResolver } from "./provider";
@@ -62,6 +64,8 @@ export interface SandboxProviderDeps {
   instabox?: InstaboxConfig | null;
   /** Absent means the same as `null`: not configured. */
   boxd?: BoxdConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  orble?: OrbleConfig | null;
   smol: SmolConfig | null;
   /** Absent means the same as `null`: not configured. */
   lume?: LumeConfig | null;
@@ -109,6 +113,8 @@ const INSTABOX_HINT =
   "Instabox provider is not configured (set INSTABOX_ENABLED=true and INSTABOX_API_KEY)";
 const BOXD_HINT =
   "Boxd provider is not configured (set BOXD_ENABLED=true and its credentials)";
+const ORBLE_HINT =
+  "Orble provider is not configured (set ORBLE_ENABLED=true and its credentials)";
 const SIMULATE_HINT =
   "Simulate provider is not configured (set SIMULATE_ENABLED=true)";
 
@@ -192,6 +198,14 @@ const PROVIDERS = {
     openAdapter: (deps, id) =>
       Promise.resolve(
         openBoxdAdapter(requireConfig(deps.boxd ?? null, BOXD_HINT), id),
+      ),
+  },
+  orble: {
+    create: (deps) =>
+      orbleProvider(requireConfig(deps.orble ?? null, ORBLE_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openOrbleAdapter(requireConfig(deps.orble ?? null, ORBLE_HINT), id),
       ),
   },
   simulate: {
