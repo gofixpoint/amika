@@ -30,11 +30,14 @@ or the name of a snapshot in the account.
   file under `/home/agent` (`../shared/rig-user.ts`).
 - **Size.** Orble has three sizes: `s` (2 vCPU, 4 GiB), `m` (4/8), and `l`
   (8/16), each with a 64 GiB disk. Any other size is refused.
-- **Stop and start.** Orble has no stop: `stop` suspends the box (memory
-  and programs kept) and `start` resumes it. Orble also suspends an idle
-  box after about 100 seconds, and a command, file call, or SSH login wakes
-  it. The idle time cannot be set; an `autoStopInterval` of 0 keeps the box
-  awake (`keep_awake`).
+- **Stop and start.** Orble has no stop call, only suspend, which keeps
+  memory and programs. `stop` powers the guest off from inside (`sync`,
+  then `poweroff`) and waits until Orble reports the box `stopped`: its
+  disk stays, its memory and programs do not. `start` resumes the box,
+  which boots a stopped one. Orble also suspends an idle box after about
+  100 seconds, keeping its memory, and a command, file call, or SSH login
+  wakes it. The idle time cannot be set; an `autoStopInterval` of 0 keeps
+  the box awake (`keep_awake`).
 - **Exec.** `bash -c` through Orble's exec, which holds a request about 50
   seconds and then hands back a job to poll. A command runs at most 10
   minutes (exit code 124), keeps only the **last 64 KiB** of each stream,

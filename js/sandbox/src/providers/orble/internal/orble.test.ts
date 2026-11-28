@@ -5,6 +5,7 @@ import {
   createOrbleSandbox,
   mapOrbleSandboxState,
   orbleSizeFor,
+  stopOrbleSandbox,
 } from "./operations";
 import { orbleShell, readOrbleFile, runOrbleScript } from "./shell";
 
@@ -159,6 +160,7 @@ describe("sizes, states, names", () => {
 
   it("keeps suspended apart from stopped", () => {
     expect(mapOrbleSandboxState("suspended")).toBe("suspended");
+    expect(mapOrbleSandboxState("stopped")).toBe("stopped");
     expect(mapOrbleSandboxState("running")).toBe("running");
   });
 
@@ -197,5 +199,74 @@ describe("createOrbleSandbox", () => {
       body: { keep_awake: true },
     });
     expect((calls[2].body as { command: string }).command).toContain("useradd");
+  });
+});
+
+describe("stop", () => {
+  /** Answer GETs with `states` in turn (the last repeats), else succeed. */
+  function boxIn(...states: string[]) {
+    return stubFetch((call) => {
+      if (call.method === "GET") {
+        return {
+          name: "b",
+          state: states.length > 1 ? states.shift() : states[0],
+        };
+      }
+      if (call.url.endsWith("/exec")) return { exit_code: 0 };
+      return { name: "b", state: "running" };
+    });
+  }
+
+  it("powers the guest off and waits until Orble reports it stopped", async () => {
+    vi.useFakeTimers();
+    try {
+      const calls = boxIn("running", "running", "stopped");
+      const stopped = stopOrbleSandbox(CONFIG, "b");
+      await vi.runAllTimersAsync();
+      await stopped;
+      const exec = calls.find((c) => c.url.endsWith("/exec"));
+      expect((exec?.body as { command: string }).command).toContain(
+        "sudo -n poweroff",
+      );
+      // No suspend: that would keep memory and programs.
+      expect(calls.some((c) => c.url.endsWith("/suspend"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("wakes a suspended box before powering it off", async () => {
+    vi.useFakeTimers();
+    try {
+      const calls = boxIn("suspended", "stopped");
+      const stopped = stopOrbleSandbox(CONFIG, "b");
+      await vi.runAllTimersAsync();
+      await stopped;
+      const order = calls
+        .filter((c) => c.method === "POST")
+        .map((c) => new URL(c.url).pathname.split("/").pop());
+      expect(order).toEqual(["resume", "exec"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does nothing to a stopped box", async () => {
+    const calls = boxIn("stopped");
+    await stopOrbleSandbox(CONFIG, "b");
+    expect(calls.filter((c) => c.method === "POST")).toEqual([]);
+  });
+
+  it("fails when the box never stops", async () => {
+    vi.useFakeTimers();
+    try {
+      boxIn("running");
+      const stopped = stopOrbleSandbox(CONFIG, "b");
+      const failed = expect(stopped).rejects.toThrow(/did not stop in time/);
+      await vi.runAllTimersAsync();
+      await failed;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

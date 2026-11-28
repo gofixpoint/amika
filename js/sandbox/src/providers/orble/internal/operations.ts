@@ -6,11 +6,13 @@
  *   (`./names.ts`), so the provider sandbox id is the box name.
  * - **Size.** Orble has three sizes: `s` (2 vCPU, 4 GiB), `m` (4/8), and
  *   `l` (8/16), each with a 64 GiB disk.
- * - **Run state.** Orble has no stop: `stop` suspends the box, keeping its
- *   memory and programs, and `start` resumes it. Orble also suspends an
- *   idle box by itself after about 100 seconds, and a command, file call,
- *   or SSH login wakes it. The idle time cannot be set. An
- *   `autoStopInterval` of 0 keeps the box awake (`keep_awake`).
+ * - **Run state.** Orble has no stop call, so `stop` powers the guest off
+ *   from inside, and Orble then reports the box `stopped`: its disk stays,
+ *   its memory and programs do not. `start` resumes it, which boots a
+ *   stopped box. Orble also suspends an idle box by itself after about 100
+ *   seconds, keeping its memory, and a command, file call, or SSH login
+ *   wakes it. The idle time cannot be set. An `autoStopInterval` of 0 keeps
+ *   the box awake (`keep_awake`).
  * - **User.** Orble logs in as `agent`. Create makes the `amika` rig user
  *   (`../../shared/rig-user.ts`) before it returns.
  */
@@ -34,7 +36,13 @@ import {
   type OrbleBox,
 } from "./client";
 import { orbleBoxName } from "./names";
-import { orbleShell } from "./shell";
+import { orbleShell, runOrbleScript } from "./shell";
+
+/** How long `stop` waits for Orble to report a powered-off box stopped. */
+const STOP_TIMEOUT_MS = 3 * 60_000;
+
+/** How often `stop` reads the box's state while it waits. */
+const STOP_POLL_MS = 2_000;
 
 /** The boot source that means Orble's own image (Debian 13). */
 export const ORBLE_BASE_IMAGE = "debian-13";
@@ -161,8 +169,8 @@ export async function deleteOrbleSandbox(
 }
 
 /**
- * Resume a suspended box. An `autoStopInterval` of 0 keeps it awake; any
- * other value lets Orble suspend it when idle again.
+ * Resume a suspended box, or boot a stopped one. An `autoStopInterval` of
+ * 0 keeps it awake; any other value lets Orble suspend it when idle again.
  */
 export async function startOrbleSandbox(
   config: OrbleConfig,
@@ -182,17 +190,46 @@ export async function startOrbleSandbox(
   await rigUserOps(orbleShell(config, name)).ensureRigUser();
 }
 
-/** Suspend a box. Orble keeps its memory and running programs. */
+/**
+ * Power a box off and wait until Orble reports it `stopped`. Orble has no
+ * stop call, only suspend, which keeps memory and programs, so the guest
+ * shuts itself down: after a `sync`, a detached `poweroff`, so the command
+ * returns before the guest goes. A sleeping box is woken first, as the
+ * command would wake it anyway.
+ */
 export async function stopOrbleSandbox(
   config: OrbleConfig,
   name: string,
 ): Promise<void> {
   const box = await getOrbleBox(config, name);
   if (!box) throw new Error(`Orble box ${name} does not exist`);
-  if (box.state === "suspended") return;
-  await requestJson(config, boxSchema, "POST", boxPath(name, "/suspend"), {
-    timeoutMs: 5 * 60_000,
-  });
+  if (box.state === "stopped") return;
+  if (box.state !== "running") {
+    await requestJson(config, boxSchema, "POST", boxPath(name, "/resume"), {
+      timeoutMs: 5 * 60_000,
+    });
+  }
+  const shutdown = await runOrbleScript(
+    config,
+    name,
+    "sync; (sleep 1; sudo -n poweroff) >/dev/null 2>&1 &",
+  );
+  if (shutdown.exitCode !== 0) {
+    throw new Error(
+      `Could not power off Orble box ${name}: ${shutdown.stderr.trim() || shutdown.stdout.trim()}`,
+    );
+  }
+  const deadline = Date.now() + STOP_TIMEOUT_MS;
+  for (;;) {
+    const state = (await getOrbleBox(config, name))?.state;
+    if (state === "stopped") return;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Orble box ${name} did not stop in time (state ${state ?? "gone"})`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
+  }
 }
 
 export async function getOrbleSandboxState(
@@ -215,6 +252,8 @@ export function mapOrbleSandboxState(rawState: string): SandboxStatus {
       return "suspending";
     case "suspended":
       return "suspended";
+    case "stopped":
+      return "stopped";
     default:
       return "unknown";
   }
