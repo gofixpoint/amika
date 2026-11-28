@@ -91,6 +91,17 @@ describe("runOrbleScript", () => {
     }
   });
 
+  it("never resends the request that starts a command", async () => {
+    const fetches = vi.fn(async () => {
+      throw new TypeError("fetch failed");
+    });
+    vi.stubGlobal("fetch", fetches);
+    await expect(runOrbleScript(CONFIG, "b", "true")).rejects.toThrow(
+      /fetch failed/,
+    );
+    expect(fetches).toHaveBeenCalledTimes(1);
+  });
+
   it("reports a timed-out command as 124", async () => {
     stubFetch(() => ({ exit_code: 124, timed_out: true }));
     expect((await runOrbleScript(CONFIG, "b", "sleep 999")).exitCode).toBe(124);
@@ -159,6 +170,34 @@ describe("files", () => {
       content: "abc",
     }));
     await expect(readOrbleFile(CONFIG, "b", "/x")).rejects.toThrow();
+  });
+
+  it("removes the parts when one fails to upload", async () => {
+    const posts: string[] = [];
+    let puts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        if (init.method === "PUT") {
+          puts += 1;
+          return puts === 2
+            ? new Response("disk full", { status: 507 })
+            : new Response(JSON.stringify({ bytes: 1 }));
+        }
+        posts.push(
+          (JSON.parse(String(init.body)) as { command: string }).command,
+        );
+        return new Response(JSON.stringify({ exit_code: 0 }));
+      }),
+    );
+    const big = new Uint8Array(15 * 1024 * 1024);
+    await expect(orbleShell(CONFIG, "b").stage("/s/f", big)).rejects.toThrow();
+    // No join after a failed part, and every part is removed.
+    expect(posts.some((c) => c.includes("cat "))).toBe(false);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toContain("rm -f");
+    expect(posts[0]).toContain("/s/f.part-0000");
+    expect(posts[0]).toContain("/s/f.part-0002");
   });
 
   it("stages a large file in parts and joins them", async () => {
@@ -296,6 +335,38 @@ describe("stop", () => {
       await vi.runAllTimersAsync();
       await stopped;
       expect(calls.filter((c) => c.url.endsWith("/exec"))).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps waiting when a later power-off fails as the guest goes down", async () => {
+    vi.useFakeTimers();
+    try {
+      let reads = 0;
+      let execs = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if ((init.method ?? "GET") === "GET") {
+            reads += 1;
+            return new Response(
+              JSON.stringify({
+                name: "b",
+                state: reads > 50 ? "stopped" : "running",
+              }),
+            );
+          }
+          execs += 1;
+          // The second power-off lands on a guest already shutting down.
+          if (execs === 2) throw new TypeError("fetch failed");
+          return new Response(JSON.stringify({ exit_code: 0 }));
+        }),
+      );
+      const stopped = stopOrbleSandbox(CONFIG, "b");
+      await vi.runAllTimersAsync();
+      await expect(stopped).resolves.toBeUndefined();
+      expect(execs).toBe(2);
     } finally {
       vi.useRealTimers();
     }

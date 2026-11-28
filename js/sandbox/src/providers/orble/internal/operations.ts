@@ -22,6 +22,7 @@ import { withStepContext } from "../../../util/errorutils";
 import type {
   CreateSandboxProviderInput,
   CreatedProviderSandbox,
+  SandboxExecResult,
   SandboxResources,
 } from "../../provider";
 import { rigUserOps } from "../../shared/rig-user";
@@ -57,9 +58,8 @@ const STOP_ATTEMPTS = 2;
  */
 const POWER_OFF_SCRIPT = [
   "set -e",
-  "command -v poweroff >/dev/null",
-  "command -v setsid >/dev/null",
-  "sudo -n true",
+  // On root's PATH, where `poweroff` lives (/usr/sbin), as sudo runs it.
+  `sudo -n sh -c 'command -v poweroff && command -v setsid' >/dev/null || { echo 'poweroff or setsid is missing, or sudo needs a password' >&2; exit 1; }`,
   "sync",
   `sudo -n setsid sh -c 'sleep 2; poweroff' </dev/null >/dev/null 2>&1 &`,
 ].join("\n");
@@ -233,8 +233,17 @@ export async function stopOrbleSandbox(
   if (box.state === "stopped") return;
   let state: string | undefined = box.state;
   for (let attempt = 1; attempt <= STOP_ATTEMPTS; attempt++) {
-    const shutdown = await runOrbleScript(config, name, POWER_OFF_SCRIPT);
-    if (shutdown.exitCode !== 0) {
+    let shutdown: SandboxExecResult | undefined;
+    try {
+      shutdown = await runOrbleScript(config, name, POWER_OFF_SCRIPT);
+    } catch {
+      // The guest may be going down under the request, from this attempt
+      // or the last. The box's state below tells.
+    }
+    // Only the first attempt's clean refusal means the box cannot power
+    // off (no `sudo`, no `poweroff`). A later one may be a guest already
+    // shutting down.
+    if (attempt === 1 && shutdown && shutdown.exitCode !== 0) {
       throw new Error(
         `Could not power off Orble box ${name}: ${shutdown.stderr.trim() || shutdown.stdout.trim()}`,
       );
