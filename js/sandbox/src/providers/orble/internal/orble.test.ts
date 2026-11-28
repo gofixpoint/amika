@@ -241,7 +241,9 @@ describe("sizes, states, names", () => {
     // The name Amika sends for a rig: `<rig>--<rig id>`.
     const rigName = "byoc-orble--baa2af16-13fc-42b7-9952-ead9bb55826e";
     expect(orbleBoxName(rigName)).toMatch(valid);
-    expect(orbleBoxName(rigName)).toMatch(/^byoc-orble-baa2af16-1-[0-9a-f]{10}$/);
+    expect(orbleBoxName(rigName)).toMatch(
+      /^byoc-orble-baa2af16-1-[0-9a-f]{10}$/,
+    );
   });
 
   it("gives every create its own box name, even for one Amika name", () => {
@@ -307,6 +309,50 @@ describe("createOrbleSandbox after a lost answer", () => {
     // The random name this create sent, never the bare Amika name.
     expect(deleted[0].url).toMatch(new RegExp(`/boxes/${sent}$`));
     expect(sent).not.toBe("rig-1");
+  });
+
+  it.each([
+    [500, 1],
+    [400, 0],
+  ])("after a %i from create, deletes %i times", async (status, deletes) => {
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ method: init.method ?? "GET", url, body: undefined });
+        if (init.method === "POST" && url.endsWith("/boxes")) {
+          return new Response(JSON.stringify({ error: "no" }), { status });
+        }
+        return new Response("{}");
+      }),
+    );
+    await expect(
+      createOrbleSandbox(ctx, CONFIG, {
+        name: "rig-1",
+        snapshot: "debian-13",
+        services: [],
+      }),
+    ).rejects.toThrow();
+    expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(deletes);
+  });
+
+  it("deletes the box it made when the rig user cannot be made", async () => {
+    const calls = stubFetch((call) =>
+      call.url.endsWith("/exec")
+        ? { exit_code: 1, stderr: "useradd failed" }
+        : { name: "x", state: "running" },
+    );
+    await expect(
+      createOrbleSandbox(ctx, CONFIG, {
+        name: "rig-1",
+        snapshot: "debian-13",
+        services: [],
+      }),
+    ).rejects.toThrow(/amika user/);
+    const sent = (calls[0].body as { name: string }).name;
+    const deleted = calls.filter((c) => c.method === "DELETE");
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0].url).toMatch(new RegExp(`/boxes/${sent}$`));
   });
 });
 
