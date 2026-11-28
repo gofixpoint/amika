@@ -42,10 +42,10 @@ const execResponseSchema = z.object({
 });
 
 const fileChunkSchema = z.object({
-  size: z.number(),
-  offset: z.number(),
-  bytes: z.number(),
-  encoding: z.string(),
+  size: z.number().int().nonnegative(),
+  offset: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+  encoding: z.enum(["utf-8", "base64"]),
   content: z.string(),
 });
 
@@ -127,7 +127,12 @@ async function stageOrbleFile(
   }
 }
 
-/** Read a file as `agent`, chunk by chunk. */
+/**
+ * Read a file as `agent`, chunk by chunk. A chunk that disagrees with
+ * itself or with the read so far (another offset, a decoded length other
+ * than `bytes`, a size that changes, or an empty chunk before the end)
+ * fails the read rather than return a corrupt file.
+ */
 export async function readOrbleFile(
   config: OrbleConfig,
   boxName: string,
@@ -135,6 +140,7 @@ export async function readOrbleFile(
 ): Promise<Uint8Array> {
   const parts: Buffer[] = [];
   let offset = 0;
+  let size: number | undefined;
   for (;;) {
     const chunk = await requestJson(
       config,
@@ -143,13 +149,25 @@ export async function readOrbleFile(
       boxPath(boxName, "/files"),
       { query: { path, offset: String(offset) } },
     );
-    parts.push(
+    const data =
       chunk.encoding === "base64"
         ? Buffer.from(chunk.content, "base64")
-        : Buffer.from(chunk.content, "utf8"),
-    );
+        : Buffer.from(chunk.content, "utf8");
+    size ??= chunk.size;
+    if (
+      chunk.offset !== offset ||
+      chunk.size !== size ||
+      data.byteLength !== chunk.bytes ||
+      offset + chunk.bytes > size
+    ) {
+      throw new Error(`Orble returned an inconsistent part of ${path}`);
+    }
+    parts.push(data);
     offset += chunk.bytes;
-    if (chunk.bytes === 0 || offset >= chunk.size) break;
+    if (offset >= size) break;
+    if (chunk.bytes === 0) {
+      throw new Error(`Orble returned ${path} short of its size`);
+    }
   }
   return new Uint8Array(Buffer.concat(parts));
 }

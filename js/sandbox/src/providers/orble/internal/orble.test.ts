@@ -87,6 +87,50 @@ describe("files", () => {
     expect(new URL(calls[1].url).searchParams.get("offset")).toBe("3");
   });
 
+  it("reads an empty file in one call", async () => {
+    stubFetch(() => ({
+      size: 0,
+      offset: 0,
+      bytes: 0,
+      encoding: "utf-8",
+      content: "",
+    }));
+    expect((await readOrbleFile(CONFIG, "b", "/x")).byteLength).toBe(0);
+  });
+
+  it.each([
+    [
+      "another offset",
+      { size: 6, offset: 3, bytes: 3, encoding: "utf-8", content: "abc" },
+    ],
+    [
+      "a decoded length other than bytes",
+      { size: 6, offset: 0, bytes: 4, encoding: "utf-8", content: "abc" },
+    ],
+    [
+      "an empty part before the end",
+      { size: 6, offset: 0, bytes: 0, encoding: "utf-8", content: "" },
+    ],
+    [
+      "more bytes than the size",
+      { size: 2, offset: 0, bytes: 3, encoding: "utf-8", content: "abc" },
+    ],
+  ])("refuses a part with %s", async (_label, chunk) => {
+    stubFetch(() => chunk);
+    await expect(readOrbleFile(CONFIG, "b", "/x")).rejects.toThrow(/\/x/);
+  });
+
+  it("refuses an unknown encoding", async () => {
+    stubFetch(() => ({
+      size: 3,
+      offset: 0,
+      bytes: 3,
+      encoding: "latin1",
+      content: "abc",
+    }));
+    await expect(readOrbleFile(CONFIG, "b", "/x")).rejects.toThrow();
+  });
+
   it("stages a large file in parts and joins them", async () => {
     const calls = stubFetch((call) =>
       call.method === "PUT" ? { bytes: 1 } : { exit_code: 0 },
