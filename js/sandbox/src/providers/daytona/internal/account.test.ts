@@ -173,4 +173,18 @@ describe("listDaytonaAccountSizes", () => {
     expect(sizes.map((s) => s.image)).toEqual(["a", "b"]);
     expect(snapshotsApi.getAllSnapshots).toHaveBeenCalledTimes(2);
   });
+
+  it("stops at an empty page when the answer has no page count", async () => {
+    snapshotsApi.getAllSnapshots
+      .mockReset()
+      .mockResolvedValueOnce({
+        data: { items: [snapshot({ name: "a", cpu: 2, mem: 4 })], page: 1 },
+      })
+      .mockResolvedValueOnce({ data: { items: [], page: 2 } });
+
+    const sizes = await listDaytonaAccountSizes(config);
+
+    expect(sizes.map((s) => s.image)).toEqual(["a"]);
+    expect(snapshotsApi.getAllSnapshots).toHaveBeenCalledTimes(2);
+  });
 });

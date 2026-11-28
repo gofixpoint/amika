@@ -80,7 +80,8 @@ async function listSnapshots(config: DaytonaConfig): Promise<SnapshotDto[]> {
       { timeout: SIZES_TIMEOUT_MS },
     );
     all.push(...data.items);
-    if (page >= data.totalPages) return all;
+    // An empty page ends the list too, should `totalPages` ever be missing.
+    if (page >= data.totalPages || data.items.length === 0) return all;
   }
 }
 
