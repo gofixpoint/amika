@@ -55,8 +55,11 @@ image) or the name of a saved snapshot in the account.
   most 10 minutes (exit code 124 after that). boat has no stdin; the
   provider stages the input as a file and pipes it in.
 - **Services.** Each service port is hosted as a protected port, whose URL
-  answers only with its `?_token=`. boat's API cannot unhost a port, so
-  route reconcile only adds ports.
+  answers only with its `?_token=`. A service that authenticates every
+  request itself (`authenticatesItself`: amikad, behind its connect token)
+  is hosted public instead, so its URL carries no token and SSH can reach
+  it. boat's API cannot unhost a port, so route reconcile runs the
+  in-sandbox `host hide` for ports Amika hosted that no service wants.
 - **Snapshots.** Saved snapshots hold the disk only. Names follow boat's
   rules (`internal/names.ts`); the name is the bootable handle.
 - **Not supported:** minted SSH access (boat cannot remove an SSH key it

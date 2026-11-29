@@ -9,7 +9,7 @@ import {
   deleteBoatSandbox,
   mapBoatSandboxState,
 } from "./operations";
-import { hostedPorts, syncBoatRoutes } from "./services";
+import { hostedPorts, refreshBoatUrls, syncBoatRoutes } from "./services";
 import { collectFrames, exitCodeOf, runBoatScript } from "./shell";
 
 const CONFIG = { apiKey: "boat_test", apiUrl: "https://boat.test/api/v1" };
@@ -598,6 +598,37 @@ describe("services", () => {
     expect(commands).toHaveLength(2);
     expect(commands[1]).toContain("host hide 4000");
     expect(commands[1]).not.toContain("8090");
+  });
+  it("hosts a service that authenticates itself public, others protected", async () => {
+    const hosted: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        hosted.push(JSON.parse(String(init.body)));
+        return json({ url: `https://x/${hosted.length}` });
+      }),
+    );
+    await refreshBoatUrls(CONFIG, "bx_1", [
+      {
+        name: "amikad",
+        url: "",
+        hostPort: 60999,
+        containerPort: 60999,
+        protocol: "tcp",
+        authenticatesItself: true,
+      },
+      {
+        name: "web",
+        url: "",
+        hostPort: 3000,
+        containerPort: 3000,
+        protocol: "tcp",
+      },
+    ]);
+    expect(hosted).toEqual([
+      { port: 60999, title: "amika:amikad", public: true },
+      { port: 3000, title: "amika:web" },
+    ]);
   });
 });
 

@@ -5,7 +5,12 @@
  * `https://<subdomain>-<port>.on.boat.dev`. We keep boat's default, a
  * protected port: the URL answers only with its `?_token=` (once, then a
  * cookie). Hosting a port again returns the same URL and token, so a
- * refresh does not end open sessions.
+ * refresh does not end open sessions. A service that authenticates every
+ * request itself (`authenticatesItself`: amikad, which checks its connect
+ * token) is hosted public, so its URL carries no token: a client that
+ * cannot send boat's token (an SSH WebSocket) can still reach it. Hosting
+ * it public every time keeps it so; a protected host after a public one
+ * would mint a new token.
  *
  * boat's API cannot list or unhost a port, so route reconcile runs the
  * in-sandbox `host list` and `host hide <port>`, as boat's login user (as
@@ -59,6 +64,7 @@ async function hostPort(
       json: {
         port: service.containerPort,
         title: `amika:${service.name}`,
+        ...(service.authenticatesItself ? { public: true } : {}),
       },
       idempotent: true,
     },

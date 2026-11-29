@@ -11,6 +11,7 @@ import { SandboxLeftBehindError } from "../../provider";
 import {
   formatPorts,
   parsePorts,
+  refreshRuntimeUrls,
   syncRuntimeRoutes,
   tokenUrl,
 } from "./services";
@@ -478,5 +479,95 @@ describe("syncRuntimeRoutes", () => {
         "amika-managed": "true",
       },
     });
+  });
+});
+
+describe("previews for a service that authenticates itself", () => {
+  const amikad = {
+    name: "amikad",
+    url: "",
+    hostPort: 60999,
+    containerPort: 60999,
+    protocol: "tcp",
+    authenticatesItself: true,
+  } as const;
+  const web = {
+    ...amikad,
+    name: "web",
+    containerPort: 3000,
+    authenticatesItself: undefined,
+  };
+  const runtime = (previews: object[] = []) =>
+    fakeRuntime((req) => {
+      const path = req.url.pathname;
+      if (path === "/v2/sandboxes/sbx_1") {
+        return json({ id: "sbx_1", state: "running", revision: 1, labels: {} });
+      }
+      if (path.endsWith(":update")) return json({});
+      if (path === "/v2/previews") return json({ items: previews });
+      if (path.endsWith("/previews")) {
+        const { port } = req.body as { port: number };
+        return json({
+          name: `${port}-abc.rt.dev`,
+          port,
+          url: `https://${port}-abc.rt.dev/`,
+        });
+      }
+      if (path.endsWith(":sign")) return json({ token: "t0k" });
+      throw new Error(`unexpected ${req.method} ${path}`);
+    });
+
+  it("gets a public preview and a URL with no token", async () => {
+    const sent = runtime();
+    const { services } = await refreshRuntimeUrls(CONFIG, "sbx_1", [
+      amikad,
+      web,
+    ]);
+    expect(services.map((s) => s.url)).toEqual([
+      "https://60999-abc.rt.dev/",
+      "https://3000-abc.rt.dev/?runtime_preview_token=t0k",
+    ]);
+    const made = sent
+      .filter(
+        (r) => r.method === "POST" && r.url.pathname.endsWith("/previews"),
+      )
+      .map((r) => r.body);
+    expect(made).toEqual([
+      { port: 60999, visibility: "public" },
+      { port: 3000, visibility: "private", ttlSeconds: 604800 },
+    ]);
+    expect(sent.filter((r) => r.url.pathname.endsWith(":sign"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("keeps a port private when another service on it needs a token", async () => {
+    const sent = runtime();
+    await refreshRuntimeUrls(CONFIG, "sbx_1", [
+      amikad,
+      { ...web, containerPort: 60999 },
+    ]);
+    const made = sent.find(
+      (r) => r.method === "POST" && r.url.pathname.endsWith("/previews"),
+    );
+    expect(made?.body).toMatchObject({ port: 60999, visibility: "private" });
+  });
+
+  it("route sync makes an existing private preview public", async () => {
+    const sent = runtime([
+      {
+        name: "60999-abc.rt.dev",
+        port: 60999,
+        url: "https://60999-abc.rt.dev/",
+        visibility: "private",
+      },
+    ]);
+    await syncRuntimeRoutes(CONFIG, "sbx_1", [amikad]);
+    const made = sent.filter(
+      (r) => r.method === "POST" && r.url.pathname.endsWith("/previews"),
+    );
+    expect(made.map((r) => r.body)).toEqual([
+      { port: 60999, visibility: "public" },
+    ]);
   });
 });
