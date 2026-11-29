@@ -57,8 +57,11 @@ image) or the name of a saved snapshot in the account.
 - **Services.** Each service port is hosted as a protected port, whose URL
   answers only with its `?_token=`. A service that authenticates every
   request itself (`authenticatesItself`: amikad, behind its connect token)
-  is hosted public instead, so its URL carries no token and SSH can reach
-  it. boat's API cannot unhost a port, so route reconcile runs the
+  is hosted public instead, unless the port also serves a service without
+  the flag, so its URL carries no token and SSH can reach it. boat also
+  opens a public port on the sandbox's IP address, where amikad answers in
+  plain HTTP: the same routes behind the same connect token, but no client
+  dials it there, and the token only ever goes to the HTTPS URL. boat's API cannot unhost a port, so route reconcile runs the
   in-sandbox `host hide` for ports Amika hosted that no service wants.
 - **Snapshots.** Saved snapshots hold the disk only. Names follow boat's
   rules (`internal/names.ts`); the name is the bootable handle.

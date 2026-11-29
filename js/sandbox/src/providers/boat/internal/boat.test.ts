@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { moduleLogger, type SandboxCtx } from "../../../logger";
 import { BoatApiError, send } from "./client";
@@ -9,7 +13,12 @@ import {
   deleteBoatSandbox,
   mapBoatSandboxState,
 } from "./operations";
-import { hostedPorts, refreshBoatUrls, syncBoatRoutes } from "./services";
+import {
+  hostCommand,
+  hostedPorts,
+  refreshBoatUrls,
+  syncBoatRoutes,
+} from "./services";
 import { collectFrames, exitCodeOf, runBoatScript } from "./shell";
 
 const CONFIG = { apiKey: "boat_test", apiUrl: "https://boat.test/api/v1" };
@@ -724,5 +733,83 @@ describe("createBoatSandbox error paths", () => {
     expect(await create()).toBeInstanceOf(Error);
     expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+  });
+});
+
+describe("hosting a service that authenticates itself", () => {
+  const amikad = {
+    name: "amikad",
+    url: "",
+    hostPort: 60999,
+    containerPort: 60999,
+    protocol: "tcp" as const,
+    authenticatesItself: true,
+  };
+
+  function fakeBoat(): unknown[] {
+    const hosted: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/host")) {
+          hosted.push(JSON.parse(String(init.body)));
+          return json({ url: "https://x" });
+        }
+        return stream({ type: "exit", exitCode: 0 });
+      }),
+    );
+    return hosted;
+  }
+
+  it("route sync hosts it public", async () => {
+    const hosted = fakeBoat();
+    await syncBoatRoutes(CONFIG, "bx_1", [amikad]);
+    expect(hosted).toEqual([
+      { port: 60999, title: "amika:amikad", public: true },
+    ]);
+  });
+
+  it("keeps a port protected when another service on it needs a token", async () => {
+    for (const order of [
+      [amikad, { ...amikad, name: "web", authenticatesItself: undefined }],
+      [{ ...amikad, name: "web", authenticatesItself: undefined }, amikad],
+    ]) {
+      const hosted = fakeBoat();
+      await refreshBoatUrls(CONFIG, "bx_1", order);
+      expect(hosted).toHaveLength(1);
+      expect(hosted[0]).not.toHaveProperty("public");
+    }
+  });
+});
+
+describe("hostCommand", () => {
+  /** Run `hostCommand(args)` in bash with `getent` answering `home`. */
+  function run(args: string, home: string) {
+    const bin = mkdtempSync(join(tmpdir(), "boat-bin-"));
+    writeFileSync(
+      join(bin, "getent"),
+      `#!/bin/sh\n[ -n "${home}" ] && echo "user:x:1000:1000::${home}:/bin/bash"\n`,
+    );
+    chmodSync(join(bin, "getent"), 0o755);
+    return spawnSync("bash", ["-c", `${hostCommand(args)}`], {
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: "/home/amika" },
+      encoding: "utf8",
+    });
+  }
+
+  it("runs boat's host from the login user's home, with that home as HOME", () => {
+    const home = mkdtempSync(join(tmpdir(), "boat-home-"));
+    mkdirSync(join(home, ".ascii"));
+    writeFileSync(join(home, ".ascii", "host"), '#!/bin/sh\necho "$HOME|$*"\n');
+    chmodSync(join(home, ".ascii", "host"), 0o755);
+    const r = run("hide 4000", home);
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim()).toBe(`${home}|hide 4000`);
+  });
+
+  it("fails clearly when the login user has no home", () => {
+    const r = run("list", "");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("no home directory");
   });
 });

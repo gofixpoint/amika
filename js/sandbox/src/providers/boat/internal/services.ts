@@ -7,7 +7,8 @@
  * cookie). Hosting a port again returns the same URL and token, so a
  * refresh does not end open sessions. A service that authenticates every
  * request itself (`authenticatesItself`: amikad, which checks its connect
- * token) is hosted public, so its URL carries no token: a client that
+ * token) is hosted public, unless the port also serves a service without
+ * the flag, so its URL carries no token: a client that
  * cannot send boat's token (an SSH WebSocket) can still reach it. Hosting
  * it public every time keeps it so; a protected host after a public one
  * would mint a new token.
@@ -50,10 +51,27 @@ function checkService(service: SandboxService): void {
   }
 }
 
+/**
+ * The ports to host public: those whose services all authenticate every
+ * request themselves. A port shared with a service that does not stays
+ * protected.
+ */
+function publicPorts(services: SandboxService[]): Set<number> {
+  const gated = new Set(
+    services.filter((s) => !s.authenticatesItself).map((s) => s.containerPort),
+  );
+  return new Set(
+    services
+      .filter((s) => s.authenticatesItself && !gated.has(s.containerPort))
+      .map((s) => s.containerPort),
+  );
+}
+
 async function hostPort(
   config: BoatConfig,
   sandboxId: string,
   service: SandboxService,
+  isPublic: boolean,
 ): Promise<string> {
   const hosted = await requestJson(
     config,
@@ -65,7 +83,7 @@ async function hostPort(
       json: {
         port: service.containerPort,
         title: `amika:${service.name}`,
-        ...(service.authenticatesItself ? { public: true } : {}),
+        ...(isPublic ? { public: true } : {}),
       },
       idempotent: true,
     },
@@ -79,13 +97,19 @@ export async function refreshBoatUrls(
   sandboxId: string,
   services: SandboxService[],
 ): Promise<RefreshUrlsResult> {
+  for (const service of services) checkService(service);
+  const open = publicPorts(services);
   const urls = new Map<number, string>();
   const refreshed: SandboxService[] = [];
   for (const service of services) {
-    checkService(service);
     let url = urls.get(service.containerPort);
     if (url === undefined) {
-      url = await hostPort(config, sandboxId, service);
+      url = await hostPort(
+        config,
+        sandboxId,
+        service,
+        open.has(service.containerPort),
+      );
       urls.set(service.containerPort, url);
     }
     refreshed.push({ ...service, url, hostPort: PUBLIC_HTTPS_PORT });
@@ -103,12 +127,13 @@ export async function syncBoatRoutes(
   sandboxId: string,
   desired: SandboxService[],
 ): Promise<void> {
+  for (const service of desired) checkService(service);
+  const open = publicPorts(desired);
   const seen = new Set<number>();
   for (const service of desired) {
-    checkService(service);
     if (seen.has(service.containerPort)) continue;
     seen.add(service.containerPort);
-    await hostPort(config, sandboxId, service);
+    await hostPort(config, sandboxId, service, open.has(service.containerPort));
   }
   const listed = await runBoatScript(config, sandboxId, hostCommand("list"));
   if (listed.exitCode !== 0) {
@@ -139,7 +164,11 @@ export async function syncBoatRoutes(
  * the DNS tool. Exported for tests.
  */
 export function hostCommand(args: string): string {
-  return `h="$(getent passwd "$(id -un)" | cut -d: -f6)" && HOME="$h" "$h/.ascii/host" ${args}`;
+  return (
+    `(h="$(getent passwd "$(id -un)" | cut -d: -f6)"; ` +
+    `[ -n "$h" ] || { echo "boat: no home directory for $(id -un)" >&2; exit 1; }; ` +
+    `HOME="$h" exec "$h/.ascii/host" ${args})`
+  );
 }
 
 /**

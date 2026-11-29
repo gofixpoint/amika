@@ -553,6 +553,43 @@ describe("previews for a service that authenticates itself", () => {
     expect(made?.body).toMatchObject({ port: 60999, visibility: "private" });
   });
 
+  it("route sync makes a public preview private when the service needs a token", async () => {
+    const sent = runtime([
+      {
+        name: "60999-abc.rt.dev",
+        port: 60999,
+        url: "https://60999-abc.rt.dev/",
+        visibility: "public",
+      },
+    ]);
+    await syncRuntimeRoutes(CONFIG, "sbx_1", [
+      { ...amikad, authenticatesItself: undefined },
+    ]);
+    const made = sent.filter(
+      (r) => r.method === "POST" && r.url.pathname.endsWith("/previews"),
+    );
+    expect(made.map((r) => r.body)).toEqual([
+      { port: 60999, visibility: "private", ttlSeconds: 604800 },
+    ]);
+  });
+
+  it("route sync leaves a preview whose visibility already matches", async () => {
+    const sent = runtime([
+      {
+        name: "60999-abc.rt.dev",
+        port: 60999,
+        url: "https://60999-abc.rt.dev/",
+        visibility: "public",
+      },
+    ]);
+    await syncRuntimeRoutes(CONFIG, "sbx_1", [amikad]);
+    expect(
+      sent.filter(
+        (r) => r.method === "POST" && r.url.pathname.endsWith("/previews"),
+      ),
+    ).toHaveLength(0);
+  });
+
   it("route sync makes an existing private preview public", async () => {
     const sent = runtime([
       {
