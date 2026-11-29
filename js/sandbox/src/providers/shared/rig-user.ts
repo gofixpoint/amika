@@ -220,8 +220,19 @@ export function ensureRigUserScript(): string {
     "fi",
     `echo ${shellQuote(`${RIG_USER} ALL=(ALL) NOPASSWD:ALL`)} | sudo -n tee /etc/sudoers.d/90-amika >/dev/null`,
     "sudo -n chmod 0440 /etc/sudoers.d/90-amika",
-    // No sudo command log: the command lines carry secrets. Installed only
-    // when visudo accepts it, since a bad sudoers file disables sudo.
+    sudoNoLogScript(),
+  ].join("\n");
+}
+
+/**
+ * A script that turns off sudo's own command log (syslog and log file),
+ * since the command lines Amika runs carry secrets. The rule is installed
+ * only when visudo accepts it, since a bad sudoers file disables sudo. For a
+ * provider whose login user already has sudo (GCP), this is the whole of
+ * the rig-user setup it needs.
+ */
+export function sudoNoLogScript(): string {
+  return [
     'quiet="$(mktemp)"',
     `printf '%s\\n' ${shellQuote(SUDO_NO_LOG_RULE)} > "$quiet"`,
     'if sudo -n visudo -cqf "$quiet"; then',

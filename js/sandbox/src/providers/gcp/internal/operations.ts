@@ -21,19 +21,23 @@ import { SANDBOX_ORG_ID_LABEL } from "../../../constants";
 import type { SandboxCtx } from "../../../logger";
 import type { SandboxStatus } from "../../../sandbox-status";
 import { withStepContext } from "../../../util/errorutils";
-import type {
-  CreateSandboxProviderInput,
-  CreatedProviderSandbox,
-  ProviderSandboxListing,
-  SandboxResources,
+import {
+  SandboxLeftBehindError,
+  type CreateSandboxProviderInput,
+  type CreatedProviderSandbox,
+  type ProviderSandboxListing,
+  type SandboxResources,
 } from "../../provider";
+import { sudoNoLogScript } from "../../shared/rig-user";
 import {
   GcpApiError,
   isNotFound,
+  operationSchema,
   requestJson,
   runOperation,
   type GcpTarget,
 } from "./client";
+import { execGcpCommand } from "./exec";
 import { ensureGcpSshFirewall, GCP_NETWORK, GCP_NETWORK_TAG } from "./firewall";
 import { gcpName } from "./names";
 import { gcpSshKey, sshKeysMetadata } from "./ssh-key";
@@ -56,6 +60,14 @@ export const GCP_STOCK_IMAGE =
 
 /** Ubuntu's image needs at least 10 GiB; 20 leaves room for the toolchain. */
 const MIN_DISK_GIB = 20;
+
+/**
+ * How long all of create may take. The control plane runs a create in a
+ * request with a 300-second limit, which also holds the work around it.
+ */
+const CREATE_TOTAL_MS = 240_000;
+/** Kept back from the create budget to delete a VM that failed. */
+const CREATE_CLEANUP_RESERVE_MS = 65_000;
 
 /** The size a create without `resources` gets. */
 const DEFAULT_RESOURCES: SandboxResources = {
@@ -141,16 +153,24 @@ export function sourceImageFor(target: GcpTarget, ref: string): string {
 }
 
 /**
- * Create a VM and wait until it takes SSH. A VM that fails on the way is
- * deleted, so it does not cost the org money or quota.
+ * Create a VM, wait until it takes SSH, and turn off sudo's command log,
+ * within {@link CREATE_TOTAL_MS}. A VM that fails on the way is deleted, so
+ * it does not cost the org money or quota; one that cannot be is named in a
+ * {@link SandboxLeftBehindError}.
  */
 export async function createGcpSandbox(
   ctx: SandboxCtx,
   target: GcpTarget,
   input: CreateSandboxProviderInput,
 ): Promise<CreatedProviderSandbox> {
+  const deadline = Date.now() + CREATE_TOTAL_MS;
+  const workUntil = deadline - CREATE_CLEANUP_RESERVE_MS;
   await withStepContext("gcp create: firewall rule", () =>
-    ensureGcpSshFirewall(target),
+    beforeDeadline(
+      ensureGcpSshFirewall(target),
+      workUntil,
+      "the firewall rule",
+    ),
   );
   const name = gcpName(input.name);
   const resources = input.resources ?? DEFAULT_RESOURCES;
@@ -200,33 +220,53 @@ export async function createGcpSandbox(
     ],
   };
 
-  const deleteFailed = () =>
-    deleteGcpSandbox(target, name).catch((cleanup: unknown) =>
-      ctx.logger.warn(
-        { err: cleanup, instance: name },
-        "Could not delete a failed GCP VM",
-      ),
+  /** Delete the failed VM; false when the delete was not accepted. */
+  const deleteFailed = (): Promise<boolean> =>
+    startGcpDelete(target, name).then(
+      () => true,
+      (cleanup: unknown) => {
+        ctx.logger.warn(
+          { err: cleanup, instance: name },
+          "Could not delete a failed GCP VM",
+        );
+        return false;
+      },
     );
 
   try {
-    await runOperation(target, "POST", `${target.zonePath}/instances`, {
-      json: body,
-    });
+    await withStepContext("gcp create: insert", () =>
+      beforeDeadline(
+        runOperation(target, "POST", `${target.zonePath}/instances`, {
+          json: body,
+        }),
+        workUntil,
+        "creating the VM",
+      ),
+    );
   } catch (error) {
     // A 4xx before the operation started made no VM. Anything else may
     // have: we picked the name, so delete by it.
     if (!(error instanceof GcpApiError && error.status < 500)) {
-      await deleteFailed();
+      if (!(await deleteFailed())) {
+        throw new SandboxLeftBehindError(name, error);
+      }
     }
     throw error;
   }
   try {
     await withStepContext("gcp create: wait for SSH", () =>
-      waitForGcpSsh(target, name),
+      waitForGcpSsh(target, name, Math.max(0, workUntil - Date.now())),
+    );
+    await withStepContext("gcp create: sudo log", () =>
+      beforeDeadline(
+        quietSudo(target, name),
+        workUntil,
+        "turning off the sudo log",
+      ),
     );
   } catch (error) {
-    await deleteFailed();
-    throw error;
+    if (await deleteFailed()) throw error;
+    throw new SandboxLeftBehindError(name, error);
   }
   return {
     provider: "gcp",
@@ -236,6 +276,61 @@ export async function createGcpSandbox(
     // to `/etc/environment`.
     envVars: {},
   };
+}
+
+/**
+ * Turn off sudo's command log on the VM: provisioning runs commands with
+ * secrets in their environment through `sudo`. The guest agent already gave
+ * `amika` sudo, so this is the only rig-user setup a VM needs.
+ */
+async function quietSudo(target: GcpTarget, name: string): Promise<void> {
+  const result = await execGcpCommand(target, name, sudoNoLogScript());
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `Could not turn off the sudo log on GCP VM ${name}: ${result.stderr.trim() || result.stdout.trim()}`,
+    );
+  }
+}
+
+/** `work`, or a failure once `until` passes without its answer. */
+async function beforeDeadline<T>(
+  work: Promise<T>,
+  until: number,
+  what: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`GCP create ran out of time ${what}`)),
+      Math.max(0, until - Date.now()),
+    );
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Ask Compute Engine to delete a VM and its boot disk, without waiting for
+ * the delete to finish: a failed create's clean-up must end within the
+ * create's budget. A missing VM is a no-op.
+ */
+async function startGcpDelete(target: GcpTarget, name: string): Promise<void> {
+  closeGcpSsh(target, name);
+  try {
+    await requestJson(
+      target,
+      operationSchema,
+      "DELETE",
+      instancePath(target, name),
+      { query: { requestId: randomUUID() }, timeoutMs: 20_000 },
+    );
+  } catch (error) {
+    if (isNotFound(error)) return;
+    throw error;
+  }
 }
 
 /** Get a VM; `null` when it does not exist. */
