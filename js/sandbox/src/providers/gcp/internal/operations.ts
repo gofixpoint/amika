@@ -71,6 +71,8 @@ const MIN_DISK_GIB = 20;
 const CREATE_TOTAL_MS = 240_000;
 /** Kept back from the create budget to delete a VM that failed. */
 const CREATE_CLEANUP_RESERVE_MS = 65_000;
+/** How long a delete waits for Compute Engine to finish deleting. */
+const DELETE_WAIT_MS = 20_000;
 
 /** The size a create without `resources` gets. */
 const DEFAULT_RESOURCES: SandboxResources = {
@@ -438,11 +440,31 @@ export async function deleteGcpSandbox(
   name: string,
 ): Promise<void> {
   closeGcpSsh(target, name);
+  let op: GcpOperation;
   try {
-    await runOperation(target, "DELETE", instancePath(target, name));
+    op = await requestJson(
+      target,
+      operationSchema,
+      "DELETE",
+      instancePath(target, name),
+      { query: { requestId: randomUUID() }, repeatable: true },
+    );
   } catch (error) {
     if (isNotFound(error)) return;
     throw error;
+  }
+  // Wait a while for the delete to end, so a delete that fails says so.
+  // One still running when the wait ends has been accepted, and Compute
+  // Engine finishes it: the control plane gives a delete 30 seconds, and
+  // deleting a VM and its disk can take longer.
+  try {
+    await beforeDeadline(
+      waitForOperation(target, op),
+      Date.now() + DELETE_WAIT_MS,
+      "",
+    );
+  } catch (error) {
+    if (causeOf(error, GcpOperationError)) throw error;
   }
 }
 
