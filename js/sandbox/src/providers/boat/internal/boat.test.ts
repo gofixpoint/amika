@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { moduleLogger, type SandboxCtx } from "../../../logger";
 import { BoatApiError, send } from "./client";
+import { leftBehindSandboxId } from "../../provider";
 import { boatSnapshotName } from "./names";
 import {
   boatTypeFor,
@@ -597,5 +598,99 @@ describe("services", () => {
     expect(commands).toHaveLength(2);
     expect(commands[1]).toContain("host hide 4000");
     expect(commands[1]).not.toContain("8090");
+  });
+});
+
+describe("createBoatSandbox error paths", () => {
+  /** A boat that makes bx_1 and answers each step per `patch`/`del`. */
+  function boat(patch: () => Response, del: () => Response) {
+    const calls: Array<{ method: string; url: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        const method = init.method ?? "GET";
+        calls.push({ method, url });
+        if (method === "PATCH") return patch();
+        if (method === "DELETE") return del();
+        if (method === "POST" && url.endsWith("/sandboxes")) {
+          return json(
+            { sandbox: { id: "bx_1", name: "n", state: "ready" } },
+            202,
+          );
+        }
+        if (url.endsWith("/sandboxes/bx_1")) {
+          return json({ sandbox: { id: "bx_1", name: "n", state: "ready" } });
+        }
+        if (url.endsWith("/commands"))
+          return stream({ type: "exit", exitCode: 0 });
+        throw new Error(`unexpected ${method} ${url}`);
+      }),
+    );
+    return calls;
+  }
+  const create = () =>
+    createBoatSandbox(ctx, CONFIG, {
+      name: "rig",
+      snapshot: "ubuntu-24.04",
+      services: [],
+    }).catch((e: unknown) => e);
+  const refused = () =>
+    json(
+      { ok: false, code: "bad", error: { code: "bad", message: "no" } },
+      400,
+    );
+  const accepted = () =>
+    json({ operation: { id: "op_1", status: "processing" } }, 202);
+
+  it("deletes the sandbox when its guard deadline cannot be cleared", async () => {
+    const calls = boat(refused, accepted);
+    const err = await create();
+    expect(err).toBeInstanceOf(Error);
+    expect(leftBehindSandboxId(err)).toBeNull();
+    expect(
+      calls.some((c) => c.method === "DELETE" && c.url.endsWith("/bx_1")),
+    ).toBe(true);
+  });
+
+  it("names the sandbox when the clear and the delete both fail", async () => {
+    vi.useFakeTimers();
+    try {
+      boat(refused, () => json({ ok: false, code: "down" }, 503));
+      const err = create();
+      await vi.runAllTimersAsync();
+      expect(leftBehindSandboxId(await err)).toBe("bx_1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not resend a create whose answer cannot be read, and deletes only its own", async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        const method = init.method ?? "GET";
+        calls.push({ method, url });
+        if (method === "POST") return new Response("not json", { status: 202 });
+        if (method === "GET") {
+          // A listing that ignored the create-id filter.
+          return json({
+            sandboxes: [
+              {
+                id: "bx_other",
+                name: "o",
+                state: "ready",
+                labels: { "amika-create-id": "someone-else" },
+              },
+            ],
+            pageInfo: { hasMore: false },
+          });
+        }
+        return json({ operation: { id: "op", status: "processing" } }, 202);
+      }),
+    );
+    expect(await create()).toBeInstanceOf(Error);
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
   });
 });

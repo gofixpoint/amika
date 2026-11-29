@@ -7,9 +7,11 @@
  * - **Size.** boat has four types (`small` 2/4, `default` 4/8, `large`
  *   8/16, `xlarge` 16/32 vCPU/GiB) and no other sizes.
  * - **Deadline.** boat stops a sandbox at a fixed deadline (`ttlSeconds`),
- *   which commands do not extend. A rig in use must not stop, so create and
- *   resume ask for none. A free trial refuses that; there we ask for the
- *   longest deadline it allows.
+ *   which commands do not extend. Create starts a sandbox with a guard
+ *   deadline, so one whose create is cut off stops by itself, and clears it
+ *   as its last step: a rig in use must not stop. A free trial refuses no
+ *   deadline; there the rig keeps the longest a trial allows. Resume keeps
+ *   whatever the sandbox has.
  * - **Secrets.** Create sets `noEnv`, so the sandbox gets none of the
  *   account's own secrets or CLI key. It also sets `monitoring: false`:
  *   boat otherwise keeps each command's text and output in its command
@@ -69,8 +71,11 @@ const POLL_INTERVAL_MS = 2_000;
  * request with a 300-second limit, which also holds the work around it.
  */
 const CREATE_TOTAL_MS = 240_000;
-/** Kept back from the create budget for the clean-up after a failure. */
-const CREATE_CLEANUP_RESERVE_MS = 40_000;
+/**
+ * Kept back from the create budget for the clean-up after a failure: a
+ * lookup and a delete of two short tries each.
+ */
+const CREATE_CLEANUP_RESERVE_MS = 65_000;
 /** The most one create try may take; with `failFast` boat answers in ~1.5 s. */
 const CREATE_REQUEST_TIMEOUT_MS = 60_000;
 /** A try needs at least this long, or boat may make the sandbox unanswered. */
@@ -237,10 +242,14 @@ export async function createBoatSandbox(
       ),
     );
     await withStepContext("boat create: rig user", () =>
-      rigUserOps(boatShell(config, id)).ensureRigUser(),
+      beforeDeadline(
+        rigUserOps(boatShell(config, id)).ensureRigUser(),
+        deadline - CREATE_CLEANUP_RESERVE_MS,
+        `making the rig user in boat sandbox ${id}`,
+      ),
     );
     await withStepContext("boat create: deadline", () =>
-      clearGuardDeadline(config, id),
+      clearGuardDeadline(config, id, deadline - CREATE_CLEANUP_RESERVE_MS),
     );
   } catch (error) {
     if (await deleteFailed(id)) throw error;
@@ -320,6 +329,41 @@ function isRetriableCreateError(error: unknown): boolean {
 }
 
 /**
+ * Request limits that keep one request, with its tries, within `until`.
+ * Throws when no time is left.
+ */
+function budgetedRequest(until: number): {
+  timeoutMs: number;
+  maxAttempts: number;
+} {
+  const left = until - Date.now();
+  if (left <= 0) throw new Error("boat create ran out of time");
+  // Two tries, each within half of what is left, so a blip does not fail
+  // the create and the pair still ends in time.
+  return { timeoutMs: Math.min(Math.floor(left / 2), 15_000), maxAttempts: 2 };
+}
+
+/** `work`, or a failure once `until` passes without its answer. */
+async function beforeDeadline<T>(
+  work: Promise<T>,
+  until: number,
+  what: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`boat create ran out of time ${what}`)),
+      Math.max(0, until - Date.now()),
+    );
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Drop the deadline a sandbox was created with, as the last step of a
  * create that finished. A free trial refuses a sandbox with none; there
  * it gets the trial's longest instead.
@@ -327,11 +371,16 @@ function isRetriableCreateError(error: unknown): boolean {
 async function clearGuardDeadline(
   config: BoatConfig,
   sandboxId: string,
+  until: number,
 ): Promise<void> {
   const patch = async (ttlSeconds: number | null) => {
+    // Cut off after the guard is cleared, the sandbox would be untracked
+    // with no deadline, so no clear starts once the budget is spent; the
+    // create then fails and deletes the sandbox.
     const res = await send(config, "PATCH", sandboxPath(sandboxId), {
       json: { ttlSeconds },
       repeatable: true,
+      ...budgetedRequest(until),
     });
     await res.body?.cancel();
   };
@@ -355,6 +404,7 @@ const sandboxInfoSchema = z.object({ sandbox: sandboxSchema });
 export async function getBoatSandbox(
   config: BoatConfig,
   sandboxId: string,
+  request: { timeoutMs?: number; maxAttempts?: number } = {},
 ): Promise<BoatSandbox | null> {
   try {
     return (
@@ -363,6 +413,7 @@ export async function getBoatSandbox(
         sandboxInfoSchema,
         "GET",
         sandboxPath(sandboxId),
+        request,
       )
     ).sandbox;
   } catch (error) {
@@ -376,11 +427,17 @@ async function waitForState(
   config: BoatConfig,
   sandboxId: string,
   wanted: ReadonlySet<string>,
-  until: number = Date.now() + SETTLE_TIMEOUT_MS,
+  until?: number,
 ): Promise<void> {
-  const deadline = until;
+  const deadline = until ?? Date.now() + SETTLE_TIMEOUT_MS;
+  const start = Date.now();
   for (;;) {
-    const sandbox = await getBoatSandbox(config, sandboxId);
+    // With a deadline, no read may outlast it.
+    const sandbox = await getBoatSandbox(
+      config,
+      sandboxId,
+      until === undefined ? {} : budgetedRequest(until),
+    );
     if (!sandbox) throw new Error(`boat sandbox ${sandboxId} is gone`);
     if (wanted.has(sandbox.state)) return;
     if (FAILED_STATES.has(sandbox.state)) {
@@ -392,7 +449,7 @@ async function waitForState(
     if (Date.now() >= deadline) {
       throw new Error(
         `boat sandbox ${sandboxId} did not settle within ` +
-          `${SETTLE_TIMEOUT_MS / 1000}s (last state: "${sandbox.state}")`,
+          `${Math.round((deadline - start) / 1000)}s (last state: "${sandbox.state}")`,
       );
     }
     await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));

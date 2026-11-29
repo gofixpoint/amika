@@ -38,8 +38,11 @@ image) or the name of a saved snapshot in the account.
 - **Deadline.** boat stops a sandbox at a fixed deadline that commands do
   not extend. Create starts each sandbox with a 30-minute deadline, so one
   whose create is cut off (the caller's request time runs out) stops by
-  itself, and clears it as its last step. A free trial refuses no
-  deadline; there the rig keeps two hours, the most a trial allows.
+  itself, and clears it as its last step. A sandbox the guard stops keeps
+  its disk, and nothing in this package deletes it: it carries the
+  `amika-managed` label, so a sweep of the account's managed sandboxes
+  can. A free trial refuses no deadline; there the rig keeps two hours,
+  the most a trial allows.
   `autoStopInterval` is not used: boat has no idle timer.
 - **Secrets.** Create sets `noEnv`, so the sandbox gets none of the boat
   account's own secrets or CLI key. It also sets `monitoring: false`, so
