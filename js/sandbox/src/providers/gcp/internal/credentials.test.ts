@@ -119,3 +119,25 @@ describe("gcpAccessToken", () => {
     await expect(gcpAccessToken(creds)).rejects.toThrow(/invalid_grant/);
   });
 });
+
+describe("gcpKeyPlacement", () => {
+  it("names the key's project and zone, the default zone when it has none", async () => {
+    const { gcpKeyPlacement } = await import("../key");
+    const key = {
+      type: "service_account",
+      project_id: "proj",
+      client_email: "sa@proj.iam.gserviceaccount.com",
+      private_key: "k",
+    };
+    expect(gcpKeyPlacement(JSON.stringify(key))).toEqual({
+      projectId: "proj",
+      zone: "us-central1-a",
+    });
+    expect(
+      gcpKeyPlacement(JSON.stringify({ ...key, zone: "europe-west4-b" })),
+    ).toEqual({ projectId: "proj", zone: "europe-west4-b" });
+    expect(() =>
+      gcpKeyPlacement(JSON.stringify({ ...key, zone: "us-central1" })),
+    ).toThrow(/not a Compute Engine zone/);
+  });
+});

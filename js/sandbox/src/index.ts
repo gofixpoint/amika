@@ -45,6 +45,7 @@ export type { OrbleConfig } from "./providers/orble/config";
 export type { RuntimeConfig } from "./providers/runtime/config";
 export type { BoatConfig } from "./providers/boat/config";
 export type { GcpConfig } from "./providers/gcp/config";
+export { gcpKeyPlacement } from "./providers/gcp/key";
 export type { AmikaHostdConfig } from "./providers/amika-hostd/config";
 // The header that carries a host's secret key on its service routes, for
 // control-plane code that dials hostd service URLs itself.
