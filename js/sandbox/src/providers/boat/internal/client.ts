@@ -106,6 +106,8 @@ export interface SendOptions {
    * general, for a call boat documents as safe to repeat (stop).
    */
   repeatable?: boolean;
+  /** How many tries in all. Default {@link MAX_ATTEMPTS}. */
+  maxAttempts?: number;
   /** Request timeout. `null`: none. Default {@link REQUEST_TIMEOUT_MS}. */
   timeoutMs?: number | null;
 }
@@ -220,6 +222,7 @@ export async function send(
   const body = opts.json === undefined ? undefined : JSON.stringify(opts.json);
   const timeoutMs =
     opts.timeoutMs === undefined ? REQUEST_TIMEOUT_MS : opts.timeoutMs;
+  const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
 
   for (let attempt = 1; ; attempt++) {
     let res: Response;
@@ -231,7 +234,7 @@ export async function send(
         signal: timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
-      if (!canRetry(method, opts, null) || attempt >= MAX_ATTEMPTS) throw error;
+      if (!canRetry(method, opts, null) || attempt >= maxAttempts) throw error;
       await sleep(retryDelayMs(null, attempt));
       continue;
     }
@@ -240,7 +243,9 @@ export async function send(
     if (
       !error.retryable ||
       !canRetry(method, opts, error) ||
-      attempt >= MAX_ATTEMPTS
+      attempt >= maxAttempts ||
+      // A wait past the cap (an hourly start limit) would only burn time.
+      (error.retryAfterSeconds ?? 0) * 1000 > MAX_RETRY_WAIT_MS
     ) {
       throw error;
     }

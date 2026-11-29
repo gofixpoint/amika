@@ -313,41 +313,162 @@ describe("createBoatSandbox settles a create whose answer was lost", () => {
   });
 });
 
-describe("createBoatSandbox keeps the rig private", () => {
-  it("unshares a sandbox boat created shared", async () => {
-    const posts: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init: RequestInit) => {
-        if (init.method === "POST") posts.push(new URL(url).pathname);
-        if (init.method === "POST" && url.endsWith("/sandboxes")) {
-          return json(
-            {
-              sandbox: {
-                id: "bx_1",
-                name: "n",
-                state: "ready",
-                visibility: "shared",
+describe("createBoatSandbox keeps the rig private and fails fast", () => {
+  it("asks for a private sandbox only if a machine is ready, and retries no_ready_machine", async () => {
+    vi.useFakeTimers();
+    try {
+      const bodies: Record<string, unknown>[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (init.method === "POST" && url.endsWith("/sandboxes")) {
+            bodies.push(JSON.parse(String(init.body)));
+            return bodies.length === 1
+              ? json(
+                  {
+                    ok: false,
+                    code: "no_ready_machine",
+                    error: { code: "no_ready_machine", message: "none" },
+                  },
+                  503,
+                )
+              : json(
+                  { sandbox: { id: "bx_1", name: "n", state: "ready" } },
+                  202,
+                );
+          }
+          if (url.endsWith("/sandboxes/bx_1")) {
+            return json({ sandbox: { id: "bx_1", name: "n", state: "ready" } });
+          }
+          if (url.endsWith("/commands")) {
+            return stream({ type: "exit", exitCode: 0 });
+          }
+          throw new Error(`unexpected ${url}`);
+        }),
+      );
+      const created = createBoatSandbox(ctx, CONFIG, {
+        name: "rig",
+        snapshot: "ubuntu-24.04",
+        services: [],
+      });
+      await vi.runAllTimersAsync();
+      expect((await created).providerSandboxId).toBe("bx_1");
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toMatchObject({
+        visibility: "private",
+        failFast: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits out a per-minute start limit, but not an hourly one", async () => {
+    vi.useFakeTimers();
+    try {
+      const limited = (retryAfterSeconds: number) =>
+        json(
+          {
+            ok: false,
+            code: "rate_limited",
+            error: { code: "rate_limited", message: "limit" },
+            retryAfterSeconds,
+          },
+          429,
+        );
+      let posts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (init.method === "POST" && url.endsWith("/sandboxes")) {
+            posts++;
+            return posts === 1
+              ? limited(30)
+              : json(
+                  { sandbox: { id: "bx_1", name: "n", state: "ready" } },
+                  202,
+                );
+          }
+          if (url.endsWith("/sandboxes/bx_1")) {
+            return json({ sandbox: { id: "bx_1", name: "n", state: "ready" } });
+          }
+          if (url.endsWith("/commands"))
+            return stream({ type: "exit", exitCode: 0 });
+          throw new Error(`unexpected ${url}`);
+        }),
+      );
+      const created = createBoatSandbox(ctx, CONFIG, {
+        name: "rig",
+        snapshot: "ubuntu-24.04",
+        services: [],
+      });
+      await vi.runAllTimersAsync();
+      expect((await created).providerSandboxId).toBe("bx_1");
+
+      // An hourly limit's wait does not fit the budget: fail at once.
+      posts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (init.method === "POST") {
+            posts++;
+            return limited(3600);
+          }
+          return json({ sandboxes: [], pageInfo: { hasMore: false } });
+        }),
+      );
+      const refused = createBoatSandbox(ctx, CONFIG, {
+        name: "rig",
+        snapshot: "ubuntu-24.04",
+        services: [],
+      }).catch((e: unknown) => e);
+      await vi.runAllTimersAsync();
+      expect(await refused).toMatchObject({ status: 429 });
+      expect(posts).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("looks for a sandbox an earlier try made, whatever the last answer", async () => {
+    vi.useFakeTimers();
+    try {
+      let posts = 0;
+      const listed: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init: RequestInit) => {
+          if (init.method === "POST" && url.endsWith("/sandboxes")) {
+            posts++;
+            if (posts === 1) throw new TypeError("fetch failed");
+            return json(
+              {
+                ok: false,
+                code: "unauthorized",
+                error: { code: "unauthorized" },
               },
-            },
-            202,
-          );
-        }
-        if (url.endsWith("/unshare")) return json({});
-        if (url.endsWith("/sandboxes/bx_1")) {
-          return json({ sandbox: { id: "bx_1", name: "n", state: "ready" } });
-        }
-        if (url.endsWith("/commands"))
-          return stream({ type: "exit", exitCode: 0 });
-        throw new Error(`unexpected ${url}`);
-      }),
-    );
-    await createBoatSandbox(ctx, CONFIG, {
-      name: "rig",
-      snapshot: "ubuntu-24.04",
-      services: [],
-    });
-    expect(posts).toContain("/api/v1/sandboxes/bx_1/unshare");
+              401,
+            );
+          }
+          if ((init.method ?? "GET") === "GET" && url.includes("/sandboxes?")) {
+            listed.push(url);
+            return json({ sandboxes: [], pageInfo: { hasMore: false } });
+          }
+          throw new Error(`unexpected ${url}`);
+        }),
+      );
+      const created = createBoatSandbox(ctx, CONFIG, {
+        name: "rig",
+        snapshot: "ubuntu-24.04",
+        services: [],
+      }).catch((e: unknown) => e);
+      await vi.runAllTimersAsync();
+      expect(await created).toMatchObject({ status: 401 });
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toContain("amika-create-id");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -380,9 +501,11 @@ describe("services", () => {
         [
           "port  url                                          title",
           "3000  https://bx-abc-3000.on.boat.dev?_token=t&_generation=1 (gated) amika:web",
-          "  60999 https://bx-abc-60999.on.boat.dev",
-          // As boat lists a port after `host hide`.
+          "60999 https://bx-abc-60999.on.boat.dev amika:amikad",
+          // As boat lists a port after `host hide`: no URL.
           "4000  (pending) (gated) (down)                     amika:x",
+          // Hosted by the account itself, not by Amika.
+          "8080  https://bx-abc-8080.on.boat.dev  my-dashboard",
         ].join("\n"),
       ),
     ).toEqual([3000, 60999]);
@@ -401,7 +524,7 @@ describe("services", () => {
           return stream(
             {
               type: "stdout",
-              data: "3000 https://bx-a-3000.on.boat.dev (gated)\n4000 https://bx-a-4000.on.boat.dev (gated)\n8090 https://bx-a-8090.on.boat.dev\n",
+              data: "3000 https://bx-a-3000.on.boat.dev (gated) amika:web\n4000 https://bx-a-4000.on.boat.dev (gated) amika:old\n8090 https://bx-a-8090.on.boat.dev amika:x\n",
             },
             { type: "exit", exitCode: 0 },
           );

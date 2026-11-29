@@ -65,14 +65,14 @@ const SETTLE_TIMEOUT_MS = 10 * 60_000;
 const POLL_INTERVAL_MS = 2_000;
 
 /**
- * How long a create request may take: without `failFast`, boat answers
- * once a machine is ready, building one when none is.
+ * How long create may keep trying, in all. The control plane runs a create
+ * in a request with a 300-second limit, and the clean-up after a failed
+ * create must fit in it too.
  */
-const CREATE_REQUEST_TIMEOUT_MS = 5 * 60_000;
-
-/** How long create keeps resending to learn what an unanswered try did. */
-const CREATE_SETTLE_MS = 10 * 60_000;
-const CREATE_RESEND_WAIT_MS = 5_000;
+const CREATE_BUDGET_MS = 200_000;
+/** The most one create try may take; with `failFast` boat answers in ~1.5 s. */
+const CREATE_REQUEST_TIMEOUT_MS = 60_000;
+const CREATE_RESEND_WAIT_MS = 3_000;
 
 /** A boat machine type and its size. */
 export interface BoatType {
@@ -151,6 +151,12 @@ export async function createBoatSandbox(
     noEnv: true,
     monitoring: false,
     ttlSeconds: null,
+    // Never shared with the boat organization's members, not even before
+    // the sandbox has a machine.
+    visibility: "private",
+    // Answer at once: a sandbox only if a machine is ready, else 503
+    // `no_ready_machine` with nothing made, which create retries.
+    failFast: true,
     ...(input.snapshot && input.snapshot !== BOAT_BASE_IMAGE
       ? { from: input.snapshot }
       : {}),
@@ -178,10 +184,9 @@ export async function createBoatSandbox(
   try {
     sandbox = await postCreate(config, body);
   } catch (error) {
-    if (!isAmbiguousCreateError(error)) throw error;
-    // Resending did not settle what boat did. The caller gets no id, so
-    // find a sandbox by its create id and delete it; one that cannot be
-    // deleted is named for the caller to delete later.
+    // An earlier try may have made a sandbox whatever the last answer
+    // was. The caller gets no id, so find any by its create id and delete
+    // it; one that cannot be deleted is named for the caller to delete.
     let found: BoatSandbox[] = [];
     try {
       found = await listManagedSandboxes(
@@ -206,9 +211,6 @@ export async function createBoatSandbox(
     await withStepContext("boat create: wait until ready", () =>
       waitForState(config, id, READY_STATES),
     );
-    await withStepContext("boat create: private", () =>
-      keepPrivate(config, sandbox),
-    );
     await withStepContext("boat create: rig user", () =>
       rigUserOps(boatShell(config, id)).ensureRigUser(),
     );
@@ -229,13 +231,14 @@ export async function createBoatSandbox(
 const createResponseSchema = z.object({ sandbox: sandboxSchema });
 
 /**
- * Post a create, and settle any answer that leaves its outcome unknown.
- * Every try sends the same `Idempotency-Key`, so boat binds at most one
- * sandbox to it and answers a resend with that sandbox: a lost answer
- * (network error, timeout, 5xx) or `idempotency_in_progress` is resent,
- * with the same key and body, until boat answers or `CREATE_SETTLE_MS`
- * runs out. On a free trial, create retries once with the trial's longest
- * deadline, under a new key, since the body changes.
+ * Post a create, and settle any answer that leaves its outcome unknown,
+ * within `CREATE_BUDGET_MS`. Every try sends the same `Idempotency-Key`,
+ * so boat binds at most one sandbox to it and answers a resend with that
+ * sandbox. A lost answer (network error, timeout, 5xx), a create still in
+ * progress under the key, and `no_ready_machine` (with `failFast`, nothing
+ * made) are tried again until boat answers or the budget runs out. On a
+ * free trial, create retries with the trial's longest deadline, under a
+ * new key, since the body changes.
  */
 async function postCreate(
   config: BoatConfig,
@@ -243,15 +246,18 @@ async function postCreate(
 ): Promise<BoatSandbox> {
   let json = body;
   let key = randomUUID();
-  const deadline = Date.now() + CREATE_SETTLE_MS;
+  const deadline = Date.now() + CREATE_BUDGET_MS;
   for (;;) {
+    const left = deadline - Date.now();
     try {
       return (
         await requestJson(config, createResponseSchema, "POST", "/sandboxes", {
           json,
           idempotent: true,
           idempotencyKey: key,
-          timeoutMs: CREATE_REQUEST_TIMEOUT_MS,
+          timeoutMs: Math.max(1_000, Math.min(left, CREATE_REQUEST_TIMEOUT_MS)),
+          // This loop retries, within the budget; `send` must not too.
+          maxAttempts: 1,
         })
       ).sandbox;
     } catch (error) {
@@ -264,40 +270,31 @@ async function postCreate(
         key = randomUUID();
         continue;
       }
-      if (!isAmbiguousCreateError(error) || Date.now() >= deadline) {
+      const wait =
+        error instanceof BoatApiError && error.retryAfterSeconds != null
+          ? error.retryAfterSeconds * 1000
+          : CREATE_RESEND_WAIT_MS;
+      if (!isRetriableCreateError(error) || Date.now() + wait >= deadline) {
         throw error;
       }
-      await new Promise((r) => setTimeout(r, CREATE_RESEND_WAIT_MS));
+      await new Promise((r) => setTimeout(r, wait));
     }
   }
 }
 
 /**
- * Whether a failed create may still have made a sandbox: anything but an
- * answer boat sends before doing work (a 4xx), other than a create still
- * in progress under its key.
+ * Whether to try a failed create again: an answer that leaves the outcome
+ * unknown (no answer, a 5xx, a create still in progress under its key),
+ * or boat's word that it made nothing for now (`no_ready_machine`, a 5xx;
+ * a start limit, 429, whose wait `postCreate` keeps within its budget).
  */
-function isAmbiguousCreateError(error: unknown): boolean {
+function isRetriableCreateError(error: unknown): boolean {
   if (!(error instanceof BoatApiError)) return true;
-  return error.status >= 500 || error.code === IDEMPOTENCY_IN_PROGRESS;
-}
-
-/**
- * Make a sandbox private when boat created it shared: in a boat
- * organization that shares new sandboxes, every member could otherwise use
- * the rig and the tokens and env values Amika puts in it. A personal
- * sandbox is always private.
- */
-async function keepPrivate(
-  config: BoatConfig,
-  sandbox: BoatSandbox,
-): Promise<void> {
-  if (sandbox.visibility !== "shared") return;
-  const res = await send(config, "POST", sandboxPath(sandbox.id, "/unshare"), {
-    json: {},
-    repeatable: true,
-  });
-  await res.body?.cancel();
+  return (
+    error.status >= 500 ||
+    error.status === 429 ||
+    error.code === IDEMPOTENCY_IN_PROGRESS
+  );
 }
 
 const sandboxInfoSchema = z.object({ sandbox: sandboxSchema });

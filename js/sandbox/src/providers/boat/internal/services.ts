@@ -9,8 +9,11 @@
  *
  * boat's API cannot list or unhost a port, so route reconcile runs the
  * in-sandbox `host list` and `host hide <port>`, as boat's login user (as
- * root, `host` is the DNS tool), to take down a port no service wants any
- * more: its URL then answers 404.
+ * root, `host` is the DNS tool), to take down a port Amika hosted that no
+ * service wants any more: its URL then answers 404, and `host list` keeps
+ * the row with no URL. Hosting the port again gives it a working URL with
+ * a new token, so a revoked link stays dead. Ports hosted outside Amika
+ * are left alone.
  */
 import { z } from "zod";
 import type { RefreshUrlsResult, SandboxService } from "../../provider";
@@ -123,17 +126,17 @@ export async function syncBoatRoutes(
 }
 
 /**
- * The ports `host list` prints as hosted, read from each line's leading
- * port number or its `-<port>.on.boat.dev` URL. A hidden port stays listed
- * as `(down)` with no URL, and is left out. Exported for tests.
+ * The ports Amika hosted that `host list` prints as hosted: rows with a
+ * `-<port>.on.boat.dev` URL whose title is one `hostPort` set (`amika:`).
+ * A port hosted outside Amika is the account's own and left alone, and a
+ * hidden port, listed with no URL, is not hosted. Exported for tests.
  */
 export function hostedPorts(listing: string): number[] {
   const ports = new Set<number>();
   for (const line of listing.split("\n")) {
-    if (line.includes("(down)")) continue;
-    const match =
-      /-(\d{1,5})\.on\.boat\.dev/.exec(line) ?? /^\s*(\d{1,5})\b/.exec(line);
-    const port = match ? Number(match[1]) : NaN;
+    const url = /-(\d{1,5})\.on\.boat\.dev/.exec(line);
+    if (!url || !/\samika:\S/.test(line)) continue;
+    const port = Number(url[1]);
     if (Number.isInteger(port) && port > 0 && port < 65536) ports.add(port);
   }
   return [...ports];
