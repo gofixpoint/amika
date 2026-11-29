@@ -27,7 +27,7 @@ import {
   refreshBoatUrls,
   syncBoatRoutes,
 } from "./internal/services";
-import { boatShell } from "./internal/shell";
+import { boatShell, removeBoatStagedFiles } from "./internal/shell";
 import {
   captureBoatSnapshot,
   deleteBoatSnapshot,
@@ -80,6 +80,10 @@ export default defineProvider(boatCapabilities, (config: BoatConfig) => {
       // `noEnv` keeps boat's env empty; env vars live in files the scrub
       // can remove.
       isEnvScrubbable: () => Promise.resolve(true),
+      // A staged file whose clean-up failed (a dropped connection) may
+      // hold a secret, such as a file write or a command's input; the
+      // scrub's own targets do not cover the staging folder.
+      removeInjectedSecrets: (id) => removeBoatStagedFiles(config, id),
     },
 
     account: { listSizes: () => listBoatSizes(config) },

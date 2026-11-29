@@ -7,14 +7,16 @@
  * cookie). Hosting a port again returns the same URL and token, so a
  * refresh does not end open sessions.
  *
- * boat's API cannot unhost a port or list hosted ports, so route reconcile
- * only hosts the ports it needs; a port no service uses stays hosted (still
- * behind its token) until the sandbox stops.
+ * boat's API cannot list or unhost a port, so route reconcile runs the
+ * in-sandbox `host list` and `host hide <port>` to take down a port no
+ * service wants any more. A hidden port keeps its token, so hosting it
+ * again later brings back the same URL.
  */
 import { z } from "zod";
 import type { RefreshUrlsResult, SandboxService } from "../../provider";
 import type { BoatConfig } from "../config";
 import { requestJson, sandboxPath } from "./client";
+import { runBoatScript } from "./shell";
 
 /** Hosted port URLs are HTTPS on the default port. */
 const PUBLIC_HTTPS_PORT = 443;
@@ -51,7 +53,10 @@ async function hostPort(
     sandboxPath(sandboxId, "/host"),
     // Hosting is idempotent: the same port gets the same URL.
     {
-      json: { port: service.containerPort, title: `amika:${service.name}` },
+      json: {
+        port: service.containerPort,
+        title: `amika:${service.name}`,
+      },
       idempotent: true,
     },
   );
@@ -78,7 +83,11 @@ export async function refreshBoatUrls(
   return { services: refreshed };
 }
 
-/** Host every desired port. See the module comment for why none is removed. */
+/**
+ * Host every desired port, then take down every other hosted port, so a
+ * revoked service's URL stops answering. Ports boat keeps for itself are
+ * left alone.
+ */
 export async function syncBoatRoutes(
   config: BoatConfig,
   sandboxId: string,
@@ -91,4 +100,43 @@ export async function syncBoatRoutes(
     seen.add(service.containerPort);
     await hostPort(config, sandboxId, service);
   }
+  const listed = await runBoatScript(config, sandboxId, "host list");
+  if (listed.exitCode !== 0) {
+    throw new Error(
+      `boat could not list the hosted ports of ${sandboxId}: ${listed.stderr.trim() || listed.stdout.trim()}`,
+    );
+  }
+  const unwanted = hostedPorts(listed.stdout).filter(
+    (port) => !seen.has(port) && !isReservedPort(port),
+  );
+  if (unwanted.length === 0) return;
+  const hidden = await runBoatScript(
+    config,
+    sandboxId,
+    unwanted.map((port) => `host hide ${port}`).join(" && "),
+  );
+  if (hidden.exitCode !== 0) {
+    throw new Error(
+      `boat could not take down ports ${unwanted.join(", ")} of ${sandboxId}: ${hidden.stderr.trim() || hidden.stdout.trim()}`,
+    );
+  }
+}
+
+/**
+ * The ports `host list` prints, read from each line's leading port number
+ * or its `-<port>.on.boat.dev` URL. Exported for tests.
+ */
+export function hostedPorts(listing: string): number[] {
+  const ports = new Set<number>();
+  for (const line of listing.split("\n")) {
+    const match =
+      /-(\d{1,5})\.on\.boat\.dev/.exec(line) ?? /^\s*(\d{1,5})\b/.exec(line);
+    const port = match ? Number(match[1]) : NaN;
+    if (Number.isInteger(port) && port > 0 && port < 65536) ports.add(port);
+  }
+  return [...ports];
+}
+
+function isReservedPort(port: number): boolean {
+  return RESERVED_PORTS.has(port) || (port >= 47984 && port <= 48010);
 }

@@ -29,10 +29,12 @@ import type {
   ProviderSandboxListing,
   SandboxResources,
 } from "../../provider";
+import { SandboxLeftBehindError } from "../../provider";
 import { rigUserOps } from "../../shared/rig-user";
 import type { BoatConfig } from "../config";
 import {
   BoatApiError,
+  IDEMPOTENCY_IN_PROGRESS,
   isNotFound,
   requestJson,
   sandboxPath,
@@ -61,6 +63,16 @@ const MAX_LABEL_VALUE_BYTES = 256;
 /** How long a create, resume, stop, or delete may take to settle. */
 const SETTLE_TIMEOUT_MS = 10 * 60_000;
 const POLL_INTERVAL_MS = 2_000;
+
+/**
+ * How long a create request may take: without `failFast`, boat answers
+ * once a machine is ready, building one when none is.
+ */
+const CREATE_REQUEST_TIMEOUT_MS = 5 * 60_000;
+
+/** How long create keeps resending to learn what an unanswered try did. */
+const CREATE_SETTLE_MS = 10 * 60_000;
+const CREATE_RESEND_WAIT_MS = 5_000;
 
 /** A boat machine type and its size. */
 export interface BoatType {
@@ -149,29 +161,43 @@ export async function createBoatSandbox(
     "Creating boat sandbox",
   );
 
-  const deleteFailed = (id: string) =>
-    deleteBoatSandbox(config, id).catch((cleanup: unknown) =>
-      ctx.logger.warn(
-        { err: cleanup, sandboxId: id },
-        "Could not delete a failed boat sandbox",
-      ),
+  /** Delete a failed sandbox; false when the delete failed. */
+  const deleteFailed = (id: string): Promise<boolean> =>
+    deleteBoatSandbox(config, id).then(
+      () => true,
+      (cleanup: unknown) => {
+        ctx.logger.warn(
+          { err: cleanup, sandboxId: id },
+          "Could not delete a failed boat sandbox",
+        );
+        return false;
+      },
     );
 
   let sandbox: BoatSandbox;
   try {
     sandbox = await postCreate(config, body);
   } catch (error) {
-    if (!(error instanceof BoatApiError && error.status < 500)) {
-      // We do not know if boat made the sandbox. The caller gets no id,
-      // so find it by its create id and delete it.
-      await listManagedSandboxes(config, `${CREATE_ID_LABEL}=${createId}`)
-        .then((found) => Promise.all(found.map((s) => deleteFailed(s.id))))
-        .catch((cleanup: unknown) =>
-          ctx.logger.warn(
-            { err: cleanup },
-            "Could not look for a sandbox after a failed boat create",
-          ),
-        );
+    if (!isAmbiguousCreateError(error)) throw error;
+    // Resending did not settle what boat did. The caller gets no id, so
+    // find a sandbox by its create id and delete it; one that cannot be
+    // deleted is named for the caller to delete later.
+    let found: BoatSandbox[] = [];
+    try {
+      found = await listManagedSandboxes(
+        config,
+        `${CREATE_ID_LABEL}=${createId}`,
+      );
+    } catch (cleanup) {
+      ctx.logger.warn(
+        { err: cleanup },
+        "Could not look for a sandbox after a failed boat create",
+      );
+    }
+    for (const left of found) {
+      if (!(await deleteFailed(left.id))) {
+        throw new SandboxLeftBehindError(left.id, error);
+      }
     }
     throw error;
   }
@@ -180,12 +206,15 @@ export async function createBoatSandbox(
     await withStepContext("boat create: wait until ready", () =>
       waitForState(config, id, READY_STATES),
     );
+    await withStepContext("boat create: private", () =>
+      keepPrivate(config, sandbox),
+    );
     await withStepContext("boat create: rig user", () =>
       rigUserOps(boatShell(config, id)).ensureRigUser(),
     );
   } catch (error) {
-    await deleteFailed(id);
-    throw error;
+    if (await deleteFailed(id)) throw error;
+    throw new SandboxLeftBehindError(id, error);
   }
   return {
     provider: "boat",
@@ -199,27 +228,76 @@ export async function createBoatSandbox(
 
 const createResponseSchema = z.object({ sandbox: sandboxSchema });
 
-/** Post a create; on a free trial, retry with the trial's longest deadline. */
+/**
+ * Post a create, and settle any answer that leaves its outcome unknown.
+ * Every try sends the same `Idempotency-Key`, so boat binds at most one
+ * sandbox to it and answers a resend with that sandbox: a lost answer
+ * (network error, timeout, 5xx) or `idempotency_in_progress` is resent,
+ * with the same key and body, until boat answers or `CREATE_SETTLE_MS`
+ * runs out. On a free trial, create retries once with the trial's longest
+ * deadline, under a new key, since the body changes.
+ */
 async function postCreate(
   config: BoatConfig,
   body: Record<string, unknown>,
 ): Promise<BoatSandbox> {
-  const post = (json: Record<string, unknown>) =>
-    requestJson(config, createResponseSchema, "POST", "/sandboxes", {
-      json,
-      idempotent: true,
-    });
-  try {
-    return (await post(body)).sandbox;
-  } catch (error) {
-    if (
-      error instanceof BoatApiError &&
-      error.code === "trial_auto_stop_required"
-    ) {
-      return (await post({ ...body, ttlSeconds: TRIAL_TTL_SECONDS })).sandbox;
+  let json = body;
+  let key = randomUUID();
+  const deadline = Date.now() + CREATE_SETTLE_MS;
+  for (;;) {
+    try {
+      return (
+        await requestJson(config, createResponseSchema, "POST", "/sandboxes", {
+          json,
+          idempotent: true,
+          idempotencyKey: key,
+          timeoutMs: CREATE_REQUEST_TIMEOUT_MS,
+        })
+      ).sandbox;
+    } catch (error) {
+      if (
+        error instanceof BoatApiError &&
+        error.code === "trial_auto_stop_required" &&
+        json === body
+      ) {
+        json = { ...body, ttlSeconds: TRIAL_TTL_SECONDS };
+        key = randomUUID();
+        continue;
+      }
+      if (!isAmbiguousCreateError(error) || Date.now() >= deadline) {
+        throw error;
+      }
+      await new Promise((r) => setTimeout(r, CREATE_RESEND_WAIT_MS));
     }
-    throw error;
   }
+}
+
+/**
+ * Whether a failed create may still have made a sandbox: anything but an
+ * answer boat sends before doing work (a 4xx), other than a create still
+ * in progress under its key.
+ */
+function isAmbiguousCreateError(error: unknown): boolean {
+  if (!(error instanceof BoatApiError)) return true;
+  return error.status >= 500 || error.code === IDEMPOTENCY_IN_PROGRESS;
+}
+
+/**
+ * Make a sandbox private when boat created it shared: in a boat
+ * organization that shares new sandboxes, every member could otherwise use
+ * the rig and the tokens and env values Amika puts in it. A personal
+ * sandbox is always private.
+ */
+async function keepPrivate(
+  config: BoatConfig,
+  sandbox: BoatSandbox,
+): Promise<void> {
+  if (sandbox.visibility !== "shared") return;
+  const res = await send(config, "POST", sandboxPath(sandbox.id, "/unshare"), {
+    json: {},
+    repeatable: true,
+  });
+  await res.body?.cancel();
 }
 
 const sandboxInfoSchema = z.object({ sandbox: sandboxSchema });
@@ -274,19 +352,21 @@ async function waitForState(
 const deletionSchema = z.object({
   operation: z.object({ id: z.string(), status: z.string() }),
 });
-const deletionStatusSchema = z.object({
-  operation: z.object({ status: z.string() }).optional(),
-  status: z.string().optional(),
-});
 
-/** Delete a sandbox and wait until boat is done. A missing one is a no-op. */
+/**
+ * Delete a sandbox. A missing one is a no-op. boat answers with a
+ * deletion operation, and the sandbox is gone from every list, restore,
+ * and fork once that exists; erasing its stored data can wait until the
+ * last upload URL issued for it expires, so the delete does not wait for
+ * that. A `blocked` operation fails.
+ */
 export async function deleteBoatSandbox(
   config: BoatConfig,
   sandboxId: string,
 ): Promise<void> {
-  let operationId: string;
+  let operation: { id: string; status: string };
   try {
-    operationId = (
+    operation = (
       await requestJson(
         config,
         deletionSchema,
@@ -295,28 +375,15 @@ export async function deleteBoatSandbox(
         // boat refuses a delete that does not name the sandbox again.
         { headers: { "X-Ascii-Confirm-Delete": sandboxId } },
       )
-    ).operation.id;
+    ).operation;
   } catch (error) {
     if (isNotFound(error)) return;
     throw error;
   }
-  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
-  for (;;) {
-    const res = await requestJson(
-      config,
-      deletionStatusSchema,
-      "GET",
-      `/deletion-operations/${encodeURIComponent(operationId)}`,
+  if (operation.status === "blocked") {
+    throw new Error(
+      `boat blocked deleting ${sandboxId} (operation ${operation.id})`,
     );
-    const status = res.operation?.status ?? res.status;
-    if (status === "completed") return;
-    if (Date.now() >= deadline) {
-      throw new Error(
-        `boat did not finish deleting ${sandboxId} within ` +
-          `${SETTLE_TIMEOUT_MS / 1000}s (last status: "${status}")`,
-      );
-    }
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
 }
 
@@ -360,8 +427,10 @@ export async function stopBoatSandbox(
   const sandbox = await getBoatSandbox(config, sandboxId);
   if (!sandbox) throw new Error(`boat sandbox ${sandboxId} does not exist`);
   if (sandbox.state === "archived") return;
+  // boat answers a repeated stop with the same operation.
   const res = await send(config, "POST", sandboxPath(sandboxId, "/stop"), {
     json: {},
+    repeatable: true,
   });
   await res.body?.cancel();
   await waitForState(config, sandboxId, new Set(["archived"]));

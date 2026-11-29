@@ -73,6 +73,7 @@ export function isNotFound(error: unknown): boolean {
  * asks the caller to wait.
  */
 const RETRY_BEFORE_WORK_CODES = new Set([
+  "boat_starting",
   "sandbox_starting",
   "sandbox_stopping",
   "sandbox_resuming",
@@ -80,6 +81,12 @@ const RETRY_BEFORE_WORK_CODES = new Set([
   "rate_limited",
   "IP_RATE_LIMIT_EXCEEDED",
 ]);
+
+/**
+ * An idempotent create sent again while boat still makes the sandbox the
+ * key is bound to: retry with the same key, and boat answers with it.
+ */
+export const IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress";
 
 /** Gateway answers that may come with no API body. */
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
@@ -92,6 +99,13 @@ export interface SendOptions {
   headers?: Record<string, string>;
   /** Send an `Idempotency-Key` (the same one on every retry). */
   idempotent?: boolean;
+  /** The `Idempotency-Key` to send, so a caller can resend with it. */
+  idempotencyKey?: string;
+  /**
+   * Retry a network failure although the method is not repeatable in
+   * general, for a call boat documents as safe to repeat (stop).
+   */
+  repeatable?: boolean;
   /** Request timeout. `null`: none. Default {@link REQUEST_TIMEOUT_MS}. */
   timeoutMs?: number | null;
 }
@@ -146,7 +160,8 @@ async function toApiError(res: Response): Promise<BoatApiError> {
         data.retryable === true ||
         detailsRetryable ||
         res.status === 429 ||
-        RETRY_BEFORE_WORK_CODES.has(code),
+        RETRY_BEFORE_WORK_CODES.has(code) ||
+        code === IDEMPOTENCY_IN_PROGRESS,
       retryAfterSeconds: data.retryAfterSeconds ?? retryAfter,
       requestId: data.requestId,
     },
@@ -164,7 +179,13 @@ function canRetry(
   opts: SendOptions,
   error: BoatApiError | null,
 ): boolean {
-  if (REPEATABLE_METHODS.has(method) || opts.idempotent === true) return true;
+  if (
+    REPEATABLE_METHODS.has(method) ||
+    opts.idempotent === true ||
+    opts.repeatable === true
+  ) {
+    return true;
+  }
   return error !== null && RETRY_BEFORE_WORK_CODES.has(error.code);
 }
 
@@ -192,7 +213,9 @@ export async function send(
     Authorization: `Bearer ${config.apiKey}`,
     ...opts.headers,
   };
-  if (opts.idempotent) headers["Idempotency-Key"] = randomUUID();
+  if (opts.idempotent) {
+    headers["Idempotency-Key"] = opts.idempotencyKey ?? randomUUID();
+  }
   if (opts.json !== undefined) headers["Content-Type"] = "application/json";
   const body = opts.json === undefined ? undefined : JSON.stringify(opts.json);
   const timeoutMs =
@@ -246,6 +269,8 @@ export const sandboxSchema = z.object({
   state: z.string(),
   error: z.string().nullish(),
   labels: z.record(z.string(), z.string()).nullish(),
+  /** `shared`, `private`, or null for a personal sandbox. */
+  visibility: z.string().nullish(),
   type: z.string().nullish(),
   vcpu: z.number().nullish(),
   memoryGB: z.number().nullish(),
