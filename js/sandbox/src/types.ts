@@ -16,6 +16,7 @@ export const SANDBOX_PROVIDER_NAMES = [
   "instabox",
   "boxd",
   "orble",
+  "runtime",
   "boat",
   "smol",
   "lume",

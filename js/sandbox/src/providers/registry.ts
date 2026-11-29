@@ -29,6 +29,8 @@ import type { BoxdConfig } from "./boxd/config";
 import boxdProvider, { openBoxdAdapter } from "./boxd/provider";
 import type { OrbleConfig } from "./orble/config";
 import orbleProvider, { openOrbleAdapter } from "./orble/provider";
+import type { RuntimeConfig } from "./runtime/config";
+import runtimeProvider, { openRuntimeAdapter } from "./runtime/provider";
 import type { BoatConfig } from "./boat/config";
 import boatProvider, { openBoatAdapter } from "./boat/provider";
 import type { SimulateConfig } from "./simulate/config";
@@ -66,6 +68,8 @@ export interface SandboxProviderDeps {
   instabox?: InstaboxConfig | null;
   /** Absent means the same as `null`: not configured. */
   boxd?: BoxdConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  runtime?: RuntimeConfig | null;
   /** Absent means the same as `null`: not configured. */
   orble?: OrbleConfig | null;
   /** Absent means the same as `null`: not configured. */
@@ -121,6 +125,8 @@ const ORBLE_HINT =
   "Orble provider is not configured (set ORBLE_ENABLED=true and its credentials)";
 const BOAT_HINT =
   "Boat provider is not configured (set BOAT_ENABLED=true and its credentials)";
+const RUNTIME_HINT =
+  "Runtime provider is not configured (set RUNTIME_ENABLED=true and its credentials)";
 const SIMULATE_HINT =
   "Simulate provider is not configured (set SIMULATE_ENABLED=true)";
 
@@ -219,6 +225,17 @@ const PROVIDERS = {
     openAdapter: (deps, id) =>
       Promise.resolve(
         openBoatAdapter(requireConfig(deps.boat ?? null, BOAT_HINT), id),
+      ),
+  },
+  runtime: {
+    create: (deps) =>
+      runtimeProvider(requireConfig(deps.runtime ?? null, RUNTIME_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openRuntimeAdapter(
+          requireConfig(deps.runtime ?? null, RUNTIME_HINT),
+          id,
+        ),
       ),
   },
   simulate: {
