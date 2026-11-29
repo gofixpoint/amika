@@ -141,9 +141,12 @@ export async function createRuntimeSandbox(
 
   const deadline = Date.now() + CREATE_TOTAL_MS;
   const workUntil = deadline - CREATE_CLEANUP_RESERVE_MS;
+  // Clean-up requests end by the create's deadline, whatever Runtime's
+  // `Retry-After` asks.
+  const cleanupRequest = { ...CLEANUP_REQUEST, until: deadline };
   /** Delete a failed sandbox; false when the delete failed. */
   const deleteFailed = (id: string): Promise<boolean> =>
-    deleteRuntimeSandbox(config, id, CLEANUP_REQUEST).then(
+    deleteRuntimeSandbox(config, id, cleanupRequest).then(
       () => true,
       (cleanup: unknown) => {
         ctx.logger.warn(
@@ -166,7 +169,7 @@ export async function createRuntimeSandbox(
       found = await listManaged(
         config,
         `${CREATE_ID_LABEL}:${createId}`,
-        CLEANUP_REQUEST,
+        cleanupRequest,
       );
     } catch (cleanup) {
       ctx.logger.warn(
@@ -240,7 +243,8 @@ async function postCreate(
       return await requestJson(config, sandboxSchema, "POST", "/sandboxes", {
         json: body,
         idempotencyKey: key,
-        timeoutMs: until - Date.now(),
+        timeoutMs: null,
+        until,
         // This loop retries, within `until`; `send` must not too.
         maxAttempts: 1,
       });
@@ -280,12 +284,17 @@ function isRetriableCreateError(error: unknown): boolean {
 function budgetedRequest(until: number): {
   timeoutMs: number;
   maxAttempts: number;
+  until: number;
 } {
   const left = until - Date.now();
   if (left <= 0) throw new Error("Runtime create ran out of time");
   // Two tries, each within half of what is left, so a blip does not fail
   // the create and the pair still ends in time.
-  return { timeoutMs: Math.min(Math.floor(left / 2), 15_000), maxAttempts: 2 };
+  return {
+    timeoutMs: Math.min(Math.floor(left / 2), 15_000),
+    maxAttempts: 2,
+    until,
+  };
 }
 
 /** `work`, or a failure once `until` passes without its answer. */
@@ -386,7 +395,7 @@ async function waitWhile(
 export async function deleteRuntimeSandbox(
   config: RuntimeConfig,
   sandboxId: string,
-  request?: Pick<SendOptions, "timeoutMs" | "maxAttempts">,
+  request?: Pick<SendOptions, "timeoutMs" | "maxAttempts" | "until">,
 ): Promise<void> {
   try {
     const res = await send(config, "DELETE", sandboxPath(sandboxId), request);
@@ -478,7 +487,7 @@ const MAX_LIST_PAGES = 1000;
 async function listManaged(
   config: RuntimeConfig,
   extraLabel?: string,
-  request?: Pick<SendOptions, "timeoutMs" | "maxAttempts">,
+  request?: Pick<SendOptions, "timeoutMs" | "maxAttempts" | "until">,
 ): Promise<RuntimeSandbox[]> {
   const all: RuntimeSandbox[] = [];
   let cursor: string | undefined;

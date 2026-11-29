@@ -5,7 +5,8 @@
  * - **Commands** go to `POST /sandboxes/{id}:exec` as argv
  *   (`["bash", "-c", script]`) with `stream: true`, so output arrives as
  *   NDJSON events: `start` with the process, `stdout` / `stderr` with
- *   `data` and its `offset`, then one `exit`. When Runtime cuts the stream
+ *   the bytes (`base64`, asked for with `outputEncoding`) and their
+ *   `offset`, then one `exit`. When Runtime cuts the stream
  *   it sends `continue` (or an `error` with a cursor), and we read the rest
  *   from the process's output. A stream that breaks without either is
  *   followed the same way, from the end of the last output read. A command
@@ -42,6 +43,7 @@ export const RUNTIME_STAGING_DIR = "/workspace/.amika-staging";
 const eventSchema = z.object({
   type: z.string(),
   data: z.string().optional(),
+  base64: z.string().optional(),
   offset: z.number().optional(),
   droppedBytes: z.number().optional(),
   resumeAt: z.number().optional(),
@@ -118,6 +120,8 @@ export async function runRuntimeScript(
   const res = await send(config, "POST", sandboxPath(sandboxId, ":exec"), {
     json: {
       cmd: ["bash", "-c", script],
+      // Bytes, so a stream that breaks is followed from its exact end.
+      outputEncoding: "base64",
       timeoutSeconds: RUNTIME_EXEC_TIMEOUT_S,
       stream: true,
     },
@@ -132,26 +136,26 @@ export async function runRuntimeScript(
 }
 
 interface OutputSink {
-  stdout(chunk: string): void;
-  stderr(chunk: string): void;
+  /** Output bytes of one stream; split characters are joined across calls. */
+  write(stream: "stdout" | "stderr", bytes: Uint8Array): void;
   /** Runtime dropped `bytes` of output before it was read. */
   dropped(bytes: number): void;
   result(exitCode: number): SandboxExecResult;
 }
 
 function outputSink(handlers?: StreamCommandHandlers): OutputSink {
-  let stdout = "";
-  let stderr = "";
+  const text = { stdout: "", stderr: "" };
+  const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
   let dropped = 0;
+  const emit = (stream: "stdout" | "stderr", chunk: string) => {
+    if (!chunk) return;
+    if (!handlers) text[stream] += chunk;
+    else if (stream === "stdout") handlers.onStdout(chunk);
+    else handlers.onStderr?.(chunk);
+  };
   return {
-    stdout: (chunk) => {
-      if (handlers) handlers.onStdout(chunk);
-      else stdout += chunk;
-    },
-    stderr: (chunk) => {
-      if (handlers) handlers.onStderr?.(chunk);
-      else stderr += chunk;
-    },
+    write: (stream, bytes) =>
+      emit(stream, decoders[stream].decode(bytes, { stream: true })),
     dropped: (bytes) => {
       dropped += bytes;
       handlers?.onStderr?.(
@@ -159,15 +163,23 @@ function outputSink(handlers?: StreamCommandHandlers): OutputSink {
       );
     },
     result: (exitCode) => {
+      emit("stdout", decoders.stdout.decode());
+      emit("stderr", decoders.stderr.decode());
       if (!handlers && dropped > 0) {
         throw new Error(
           `Runtime dropped ${dropped} bytes of the command's output ` +
             `(it exited ${exitCode})`,
         );
       }
-      return { exitCode, stdout, stderr };
+      return { exitCode, stdout: text.stdout, stderr: text.stderr };
     },
   };
+}
+
+/** The bytes of an output event or chunk: `base64`, else its text. */
+function outputBytes(out: { base64?: string; data?: string; text?: string }) {
+  if (out.base64 !== undefined) return Buffer.from(out.base64, "base64");
+  return Buffer.from(out.data ?? out.text ?? "");
 }
 
 type StreamEnd =
@@ -181,7 +193,7 @@ type StreamEnd =
  */
 export async function foldEvents(
   lines: AsyncIterable<string>,
-  sink: Pick<OutputSink, "stdout" | "stderr" | "dropped">,
+  sink: Pick<OutputSink, "write" | "dropped">,
 ): Promise<StreamEnd> {
   let processId: string | undefined;
   /** Where the output read so far ends, in bytes. */
@@ -197,12 +209,9 @@ export async function foldEvents(
           break;
         case "stdout":
         case "stderr": {
-          const data = event.data ?? "";
-          if (event.type === "stderr") sink.stderr(data);
-          else sink.stdout(data);
-          if (event.offset !== undefined) {
-            cursor = event.offset + Buffer.byteLength(data);
-          }
+          const bytes = outputBytes(event);
+          sink.write(event.type, bytes);
+          if (event.offset !== undefined) cursor = event.offset + bytes.length;
           break;
         }
         case "truncated":
@@ -272,7 +281,11 @@ export function exitCodeOf(end: {
 
 const outputSchema = z.object({
   chunks: z.array(
-    z.object({ stream: z.string(), text: z.string().optional() }),
+    z.object({
+      stream: z.string(),
+      text: z.string().optional(),
+      base64: z.string().optional(),
+    }),
   ),
   nextCursor: z.number(),
   truncated: z.boolean().optional(),
@@ -307,8 +320,10 @@ async function followOutput(
     );
     if (out.truncated) sink.dropped(out.droppedBytes ?? 0);
     for (const chunk of out.chunks) {
-      if (chunk.stream === "stderr") sink.stderr(chunk.text ?? "");
-      else sink.stdout(chunk.text ?? "");
+      sink.write(
+        chunk.stream === "stderr" ? "stderr" : "stdout",
+        outputBytes(chunk),
+      );
     }
     cursor = out.nextCursor;
     if (out.chunks.length === 0) {

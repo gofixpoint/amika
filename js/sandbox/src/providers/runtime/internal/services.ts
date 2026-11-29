@@ -9,11 +9,13 @@
  *
  * A preview has no labels, so the sandbox's {@link PREVIEW_PORTS_LABEL}
  * records the ports Amika served a service on, before it makes their
- * previews. Route reconcile deletes only those previews, and only once no
- * desired service uses them: a preview the Runtime project's members made
- * on another port is left alone. Before a delete, `:rotate` refuses every
- * token signed for the preview, since one made again on the port has the
- * same address.
+ * previews. A port stays recorded once added: a refresh racing a revoke
+ * can make a revoked port's preview again, and the next route reconcile
+ * must still know it as Amika's. Route reconcile deletes the previews on
+ * recorded ports no desired service uses, and leaves alone the previews
+ * the Runtime project's members made on other ports. Before a delete,
+ * `:rotate` refuses every token signed for the preview, since one made
+ * again on the port has the same address.
  */
 import { z } from "zod";
 import type { RefreshUrlsResult, SandboxService } from "../../provider";
@@ -21,6 +23,7 @@ import type { RuntimeConfig } from "../config";
 import {
   isNotFound,
   requestJson,
+  RuntimeApiError,
   sandboxPath,
   sandboxSchema,
   send,
@@ -154,20 +157,13 @@ export async function syncRuntimeRoutes(
 ): Promise<void> {
   for (const service of desired) checkService(service);
   const wanted = new Set(desired.map((s) => s.containerPort));
-  const { labels, owned } = await readOwnedPorts(config, sandboxId);
   // Record the wanted ports before any preview is made for them.
-  const claimed = new Set([...owned, ...wanted]);
-  if (claimed.size !== owned.size) {
-    await writeOwnedPorts(config, sandboxId, labels, claimed);
-  }
+  const owned = await claimPorts(config, sandboxId, [...wanted]);
   const existing = await listPreviews(config, sandboxId);
   for (const preview of existing) {
-    if (claimed.has(preview.port) && !wanted.has(preview.port)) {
+    if (owned.has(preview.port) && !wanted.has(preview.port)) {
       await deletePreview(config, preview.name);
     }
-  }
-  if (claimed.size !== wanted.size) {
-    await writeOwnedPorts(config, sandboxId, labels, wanted);
   }
   const have = new Set(existing.map((p) => p.port));
   for (const port of wanted) {
@@ -206,52 +202,58 @@ export function formatPorts(ports: Iterable<number>): string {
   return [...new Set(ports)].sort((a, b) => a - b).join(",");
 }
 
-/** Add `ports` to the ports Amika owns. */
+/** Times a label write is tried when the sandbox changed under it. */
+const MAX_LABEL_WRITES = 5;
+
+/**
+ * Add `ports` to the ports Amika owns, and return them all. The write
+ * names the sandbox's revision (`If-Match`), so a concurrent write is
+ * never lost: on a stale revision the labels are read and merged again.
+ */
 async function claimPorts(
   config: RuntimeConfig,
   sandboxId: string,
   ports: number[],
-): Promise<void> {
-  const { labels, owned } = await readOwnedPorts(config, sandboxId);
-  const claimed = new Set([...owned, ...ports]);
-  if (claimed.size !== owned.size) {
-    await writeOwnedPorts(config, sandboxId, labels, claimed);
+): Promise<Set<number>> {
+  for (let attempt = 1; ; attempt++) {
+    const sandbox = await requestJson(
+      config,
+      sandboxSchema,
+      "GET",
+      sandboxPath(sandboxId),
+    );
+    const labels = sandbox.labels ?? {};
+    const owned = parsePorts(labels[PREVIEW_PORTS_LABEL]);
+    const claimed = new Set([...owned, ...ports]);
+    if (claimed.size === owned.size) return owned;
+    // An update replaces every label but Runtime's own (`runtime.`), so
+    // the rest are sent as they are.
+    const next = Object.fromEntries(
+      Object.entries(labels).filter(([key]) => !key.startsWith("runtime.")),
+    );
+    next[PREVIEW_PORTS_LABEL] = formatPorts(claimed);
+    try {
+      const res = await send(
+        config,
+        "POST",
+        sandboxPath(sandboxId, ":update"),
+        {
+          json: { labels: next },
+          headers:
+            sandbox.revision == null
+              ? undefined
+              : { "If-Match": String(sandbox.revision) },
+        },
+      );
+      await res.body?.cancel();
+      return claimed;
+    } catch (error) {
+      // Runtime answers a stale revision with 409 `precondition_failed`
+      // (its spec says 412; accept either).
+      const stale =
+        error instanceof RuntimeApiError &&
+        (error.status === 412 || error.reason === "precondition_failed");
+      if (!stale || attempt >= MAX_LABEL_WRITES) throw error;
+    }
   }
-}
-
-/** The sandbox's labels, and the ports Amika owns among them. */
-async function readOwnedPorts(
-  config: RuntimeConfig,
-  sandboxId: string,
-): Promise<{ labels: Record<string, string>; owned: Set<number> }> {
-  const sandbox = await requestJson(
-    config,
-    sandboxSchema,
-    "GET",
-    sandboxPath(sandboxId),
-  );
-  const labels = sandbox.labels ?? {};
-  return { labels, owned: parsePorts(labels[PREVIEW_PORTS_LABEL]) };
-}
-
-/**
- * Write the sandbox's labels with {@link PREVIEW_PORTS_LABEL} set to
- * `ports`. An update replaces every label but Runtime's own (`runtime.`),
- * so the rest are sent as they are.
- */
-async function writeOwnedPorts(
-  config: RuntimeConfig,
-  sandboxId: string,
-  labels: Record<string, string>,
-  ports: Set<number>,
-): Promise<void> {
-  const next = Object.fromEntries(
-    Object.entries(labels).filter(([key]) => !key.startsWith("runtime.")),
-  );
-  if (ports.size > 0) next[PREVIEW_PORTS_LABEL] = formatPorts(ports);
-  else delete next[PREVIEW_PORTS_LABEL];
-  const res = await send(config, "POST", sandboxPath(sandboxId, ":update"), {
-    json: { labels: next },
-  });
-  await res.body?.cancel();
 }

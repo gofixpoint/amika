@@ -60,17 +60,20 @@ as a version this provider captured.
 - **Exec.** argv `bash -c`, streamed as NDJSON, at most 30 minutes (exit
   code 124 after that). When Runtime cuts a stream, or the stream breaks,
   the provider reads the rest from the process's output, from where the
-  stream stopped. Output Runtime dropped before it was read fails a
-  buffered command and is noted on a streamed command's stderr.
+  stream stopped (output comes as base64, so that point is exact).
+  Output Runtime dropped before it was read fails a buffered command and
+  is noted on a streamed command's stderr.
 - **Services.** Each service port gets a private preview. Its URL carries a
   signed token as `?runtime_preview_token=`, valid for seven days; a
   refresh signs a new one. Runtime allows a token no later end than the
   API key that signs it, so a key that expires within seven days is not
   supported.
   Previews have no labels: the sandbox's `amika-preview-ports` label
-  records the ports Amika serves, and route sync deletes only those
-  previews, rotating their tokens first, since a preview made again on the
-  port has the same address.
+  records the ports Amika serves (written with `If-Match` on the
+  sandbox's revision), and route sync deletes only the previews on those
+  ports, rotating their tokens first, since a preview made again on the
+  port has the same address. A port stays recorded once added, so a
+  preview a racing refresh makes again is deleted by the next sync.
 - **Staged files.** `removeInjectedSecrets` removes the staging folder
   (`/workspace/.amika-staging`) before a snapshot.
 - **Snapshots.** Capture saves the **disk only**, as the next version of an

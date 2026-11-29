@@ -34,10 +34,11 @@ async function* broken(...events: object[]): AsyncGenerator<string> {
 
 function sink() {
   const out = { stdout: "", stderr: "", dropped: 0 };
+  const decoder = new TextDecoder();
   return {
     out,
-    stdout: (c: string) => (out.stdout += c),
-    stderr: (c: string) => (out.stderr += c),
+    write: (stream: "stdout" | "stderr", bytes: Uint8Array) =>
+      (out[stream] += decoder.decode(bytes)),
     dropped: (n: number) => (out.dropped += n),
   };
 }
@@ -134,6 +135,18 @@ describe("foldEvents", () => {
     expect(s.out.stdout).toBe("héllo");
   });
 
+  it("counts the exact bytes of output that is not UTF-8", async () => {
+    const end = await foldEvents(
+      broken(
+        { type: "start", processId: "p1" },
+        // Three bytes, none of them valid UTF-8.
+        { type: "stdout", base64: "/v/+", offset: 0 },
+      ),
+      sink(),
+    );
+    expect(end).toEqual({ kind: "continue", processId: "p1", cursor: 3 });
+  });
+
   it("rethrows a stream that broke before its process was named", async () => {
     await expect(foldEvents(broken(), sink())).rejects.toThrow(/terminated/);
   });
@@ -206,6 +219,19 @@ describe("send", () => {
     )[1].headers as Record<string, string>;
     expect(headers["Runtime-Version"]).toBe("2026-10-27");
     expect(headers["Idempotency-Key"]).toMatch(/^[0-9a-f-]{36}$/);
+  });
+});
+
+describe("send with a deadline", () => {
+  it("fails at once when Runtime's Retry-After would pass the deadline", async () => {
+    fakeRuntime(() =>
+      json({ error: { code: "rate_limited" } }, 429, { "retry-after": "60" }),
+    );
+    const started = Date.now();
+    await expect(
+      send(CONFIG, "GET", "/sandboxes", { until: Date.now() + 5_000 }),
+    ).rejects.toThrow(/rate_limited/);
+    expect(Date.now() - started).toBeLessThan(1_000);
   });
 });
 
@@ -376,11 +402,7 @@ describe("syncRuntimeRoutes", () => {
         return json({
           id: "sbx_1",
           state: "running",
-          labels: {
-            "amika-preview-ports": "3000,4000",
-            "amika-managed": "true",
-            "runtime.owner": "kept by Runtime",
-          },
+          labels: { "amika-preview-ports": "3000,4000" },
         });
       }
       if (path === "/v2/previews") {
@@ -400,14 +422,61 @@ describe("syncRuntimeRoutes", () => {
     const calls = sent
       .filter((r) => r.method !== "GET")
       .map((r) => `${r.method} ${decodeURIComponent(r.url.pathname)}`);
+    // 4000 stays recorded: a racing refresh may make it again.
     expect(calls).toEqual([
       "POST /v2/previews/4000-abc.rt.dev:rotate",
       "DELETE /v2/previews/4000-abc.rt.dev",
-      "POST /v2/sandboxes/sbx_1:update",
     ]);
-    const update = sent.find((r) => r.url.pathname.endsWith(":update"));
-    expect(update?.body).toEqual({
-      labels: { "amika-preview-ports": "3000", "amika-managed": "true" },
+  });
+
+  it("records a new port against the revision it read, again when stale", async () => {
+    let revision = 7;
+    const updates: Sent[] = [];
+    fakeRuntime((req) => {
+      const path = req.url.pathname;
+      if (path === "/v2/sandboxes/sbx_1" && req.method === "GET") {
+        return json({
+          id: "sbx_1",
+          state: "running",
+          revision,
+          labels: {
+            "amika-preview-ports": revision === 7 ? "3000" : "3000,4000",
+            "amika-managed": "true",
+            "runtime.owner": "kept by Runtime",
+          },
+        });
+      }
+      if (path.endsWith(":update")) {
+        updates.push(req);
+        if (updates.length === 1) {
+          // Another write landed first.
+          revision = 8;
+          // As Runtime answers a stale revision.
+          return json(
+            {
+              error: {
+                code: "conflict",
+                details: { reason: "precondition_failed" },
+              },
+            },
+            409,
+          );
+        }
+        return json({});
+      }
+      if (path === "/v2/previews") return json({ items: [] });
+      return json({ name: "x", port: 1, url: "https://x/" });
+    });
+    await syncRuntimeRoutes(CONFIG, "sbx_1", [
+      { name: "api", containerPort: 5000, protocol: "tcp" } as never,
+    ]);
+    expect(updates.map((u) => u.headers["If-Match"])).toEqual(["7", "8"]);
+    // The retry merges the concurrent write's 4000.
+    expect(updates[1].body).toEqual({
+      labels: {
+        "amika-preview-ports": "3000,4000,5000",
+        "amika-managed": "true",
+      },
     });
   });
 });

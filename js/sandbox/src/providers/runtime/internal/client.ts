@@ -93,6 +93,14 @@ export interface SendOptions {
    * across calls. Default: a new key for this call, kept for its retries.
    */
   idempotencyKey?: string;
+  /**
+   * A time (ms since the epoch) the request and its retries must end by:
+   * each try's timeout is cut to the time left, and no retry starts whose
+   * wait would reach it.
+   */
+  until?: number;
+  /** More headers to send. */
+  headers?: Record<string, string>;
 }
 
 /** Refuse a key this client cannot use, before any request. */
@@ -183,6 +191,7 @@ export async function send(
     Authorization: `Bearer ${config.apiKey}`,
     "Runtime-Version": RUNTIME_API_VERSION,
     Accept: opts.accept ?? "application/json",
+    ...opts.headers,
   };
   if (method !== "GET") {
     headers["Idempotency-Key"] = opts.idempotencyKey ?? randomUUID();
@@ -199,24 +208,44 @@ export async function send(
     opts.timeoutMs === undefined ? REQUEST_TIMEOUT_MS : opts.timeoutMs;
   const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
 
+  const { until } = opts;
+  /** Wait before the next try, or throw `error` when none may start. */
+  const beforeRetry = async (
+    error: unknown,
+    attempt: number,
+    wait: number,
+  ): Promise<void> => {
+    if (attempt >= maxAttempts) throw error;
+    if (until !== undefined && Date.now() + wait >= until) throw error;
+    await sleep(wait);
+  };
+
   for (let attempt = 1; ; attempt++) {
+    let tryTimeout = timeoutMs;
+    if (until !== undefined) {
+      const left = until - Date.now();
+      if (left <= 0) {
+        throw new Error(`Runtime ${method} ${path} ran out of time`);
+      }
+      tryTimeout = tryTimeout === null ? left : Math.min(tryTimeout, left);
+    }
     let res: Response;
     try {
       res = await fetch(apiUrl(config, path, opts.query), {
         method,
         headers,
         body,
-        signal: timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs),
+        signal:
+          tryTimeout === null ? undefined : AbortSignal.timeout(tryTimeout),
       });
     } catch (error) {
-      if (attempt >= maxAttempts) throw error;
-      await sleep(retryDelayMs(null, attempt));
+      await beforeRetry(error, attempt, retryDelayMs(null, attempt));
       continue;
     }
     if (res.ok) return res;
     const error = await toApiError(res);
-    if (!error.retryable || attempt >= maxAttempts) throw error;
-    await sleep(retryDelayMs(error, attempt));
+    if (!error.retryable) throw error;
+    await beforeRetry(error, attempt, retryDelayMs(error, attempt));
   }
 }
 
@@ -244,5 +273,7 @@ export const sandboxSchema = z.object({
   vcpu: z.number().nullish(),
   memoryGB: z.number().nullish(),
   diskGB: z.number().nullish(),
+  /** Changed by every change; an update's `If-Match` names it. */
+  revision: z.number().nullish(),
 });
 export type RuntimeSandbox = z.infer<typeof sandboxSchema>;
