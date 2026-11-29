@@ -6,6 +6,10 @@
  * requests that carry a preview token, as the `x-runtime-preview-token`
  * header or the `?runtime_preview_token=` query. A refresh signs a new
  * token (`:sign`), which leaves the old ones working until they expire.
+ * A port whose services all authenticate every request themselves
+ * (`authenticatesItself`: amikad, which checks its connect token) gets a
+ * **public** preview instead, and its URL carries no token: a client that
+ * cannot send Runtime's (an SSH WebSocket) can still reach it.
  *
  * A preview has no labels, so the sandbox's {@link PREVIEW_PORTS_LABEL}
  * records the ports Amika served a service on, before it makes their
@@ -48,6 +52,7 @@ const previewSchema = z.object({
   name: z.string(),
   port: z.number(),
   url: z.string(),
+  visibility: z.string().nullish(),
   token: z.string().nullish(),
 });
 const previewListSchema = z.object({
@@ -64,18 +69,47 @@ function checkService(service: SandboxService): void {
   }
 }
 
+type Visibility = "public" | "private";
+
+/**
+ * Each port's preview visibility: public only when every service on it
+ * authenticates every request itself.
+ */
+function visibilityByPort(services: SandboxService[]): Map<number, Visibility> {
+  const byPort = new Map<number, Visibility>();
+  for (const service of services) {
+    const own: Visibility = service.authenticatesItself ? "public" : "private";
+    const seen = byPort.get(service.containerPort);
+    byPort.set(
+      service.containerPort,
+      seen === undefined || seen === own ? own : "private",
+    );
+  }
+  return byPort;
+}
+
+/**
+ * Make the port's preview, or set the visibility of the one there.
+ * Idempotent per port: the same preview comes back.
+ */
 async function ensurePreview(
   config: RuntimeConfig,
   sandboxId: string,
   port: number,
+  visibility: Visibility,
 ): Promise<z.infer<typeof previewSchema>> {
-  // Idempotent per port: the same preview comes back.
   return requestJson(
     config,
     previewSchema,
     "POST",
     sandboxPath(sandboxId, "/previews"),
-    { json: { port, visibility: "private", ttlSeconds: TOKEN_TTL_S } },
+    {
+      json: {
+        port,
+        visibility,
+        ...(visibility === "private" ? { ttlSeconds: TOKEN_TTL_S } : {}),
+      },
+    },
   );
 }
 
@@ -86,7 +120,10 @@ export function tokenUrl(url: string, token: string): string {
   return withToken.toString();
 }
 
-/** Make each service's preview and return a freshly signed URL for it. */
+/**
+ * Make each service's preview and return its URL: freshly signed for a
+ * private preview, plain for a public one.
+ */
 export async function refreshRuntimeUrls(
   config: RuntimeConfig,
   sandboxId: string,
@@ -98,29 +135,42 @@ export async function refreshRuntimeUrls(
     sandboxId,
     services.map((s) => s.containerPort),
   );
+  const visibility = visibilityByPort(services);
   const urls = new Map<number, string>();
   const refreshed: SandboxService[] = [];
   for (const service of services) {
     let url = urls.get(service.containerPort);
     if (url === undefined) {
-      const preview = await ensurePreview(
+      url = await previewUrl(
         config,
         sandboxId,
         service.containerPort,
+        visibility.get(service.containerPort) ?? "private",
       );
-      const signed = await requestJson(
-        config,
-        signedSchema,
-        "POST",
-        `/previews/${encodeURIComponent(preview.name)}:sign`,
-        { query: { ttlSeconds: String(TOKEN_TTL_S) } },
-      );
-      url = tokenUrl(preview.url, signed.token);
       urls.set(service.containerPort, url);
     }
     refreshed.push({ ...service, url, hostPort: PUBLIC_HTTPS_PORT });
   }
   return { services: refreshed };
+}
+
+/** The port's preview URL, with a fresh token when it is private. */
+async function previewUrl(
+  config: RuntimeConfig,
+  sandboxId: string,
+  port: number,
+  visibility: Visibility,
+): Promise<string> {
+  const preview = await ensurePreview(config, sandboxId, port, visibility);
+  if (visibility === "public") return preview.url;
+  const signed = await requestJson(
+    config,
+    signedSchema,
+    "POST",
+    `/previews/${encodeURIComponent(preview.name)}:sign`,
+    { query: { ttlSeconds: String(TOKEN_TTL_S) } },
+  );
+  return tokenUrl(preview.url, signed.token);
 }
 
 async function listPreviews(
@@ -148,7 +198,8 @@ async function listPreviews(
 
 /**
  * Make the sandbox's previews match `desired`: one for each desired port,
- * and none of Amika's on any other.
+ * with the visibility its services call for, and none of Amika's on any
+ * other.
  */
 export async function syncRuntimeRoutes(
   config: RuntimeConfig,
@@ -156,7 +207,8 @@ export async function syncRuntimeRoutes(
   desired: SandboxService[],
 ): Promise<void> {
   for (const service of desired) checkService(service);
-  const wanted = new Set(desired.map((s) => s.containerPort));
+  const visibility = visibilityByPort(desired);
+  const wanted = new Set(visibility.keys());
   // Record the wanted ports before any preview is made for them.
   const owned = await claimPorts(config, sandboxId, [...wanted]);
   const existing = await listPreviews(config, sandboxId);
@@ -165,9 +217,14 @@ export async function syncRuntimeRoutes(
       await deletePreview(config, preview.name);
     }
   }
-  const have = new Set(existing.map((p) => p.port));
-  for (const port of wanted) {
-    if (!have.has(port)) await ensurePreview(config, sandboxId, port);
+  // Runtime's default visibility is private.
+  const have = new Map(
+    existing.map((p) => [p.port, p.visibility ?? "private"]),
+  );
+  for (const [port, wantedVisibility] of visibility) {
+    if (have.get(port) !== wantedVisibility) {
+      await ensurePreview(config, sandboxId, port, wantedVisibility);
+    }
   }
 }
 

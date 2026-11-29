@@ -74,6 +74,9 @@ as a version this provider captured.
   ports, rotating their tokens first, since a preview made again on the
   port has the same address. A port stays recorded once added, so a
   preview a racing refresh makes again is deleted by the next sync.
+  A port whose services all authenticate every request themselves
+  (`authenticatesItself`: amikad, behind its connect token) gets a public
+  preview instead, so its URL carries no token and SSH can reach it.
 - **Staged files.** `removeInjectedSecrets` removes the staging folder
   (`/workspace/.amika-staging`) before a snapshot.
 - **Snapshots.** Capture saves the **disk only**, as the next version of an
@@ -81,7 +84,8 @@ as a version this provider captured.
   memory, which a scrub cannot clean. The handle is the version's id.
 - **Names.** Runtime sandbox names have undocumented rules, so create sends
   none; the exact name rides in the `amika-sandbox-name` label.
-- **Not supported:** SSH (Runtime has none), auto-delete, and account sizes.
+- **Not supported:** Runtime's own SSH (Amika's SSH goes through amikad's
+  public preview), auto-delete, and account sizes.
 
 ## Running the contract suite
 
