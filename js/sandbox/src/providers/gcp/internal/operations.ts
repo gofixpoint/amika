@@ -31,10 +31,13 @@ import {
 import { sudoNoLogScript } from "../../shared/rig-user";
 import {
   GcpApiError,
+  GcpOperationError,
   isNotFound,
   operationSchema,
   requestJson,
   runOperation,
+  waitForOperation,
+  type GcpOperation,
   type GcpTarget,
 } from "./client";
 import { execGcpCommand } from "./exec";
@@ -180,10 +183,11 @@ export async function createGcpSandbox(
     { name: input.name, gcpName: name, snapshot: input.snapshot, zone },
     "Creating GCP VM",
   );
+  const createId = randomUUID();
   const metadata: Record<string, string> = {
     ...input.labels,
     [GCP_NAME_METADATA_KEY]: input.name,
-    [CREATE_ID_METADATA_KEY]: randomUUID(),
+    [CREATE_ID_METADATA_KEY]: createId,
     "ssh-keys": sshKeysMetadata(sshKey),
     // The `ssh-keys` item works only without OS Login, which a project or
     // org policy may turn on.
@@ -220,34 +224,74 @@ export async function createGcpSandbox(
     ],
   };
 
-  /** Delete the failed VM; false when the delete was not accepted. */
-  const deleteFailed = (): Promise<boolean> =>
-    startGcpDelete(target, name).then(
-      () => true,
-      (cleanup: unknown) => {
-        ctx.logger.warn(
-          { err: cleanup, instance: name },
-          "Could not delete a failed GCP VM",
-        );
-        return false;
-      },
-    );
+  /**
+   * Delete the VM this create made, by the create's deadline. True when
+   * nothing of this create's is left: the VM's delete was accepted, or
+   * there is no VM and the insert has ended, or the VM by that name is
+   * another create's (its create id differs), which is never deleted.
+   * False when a VM may be left: the delete failed, or the insert was cut
+   * off before it ended and no VM shows yet, so one may still appear.
+   */
+  const cleanUp = async (insertEnded: boolean): Promise<boolean> => {
+    try {
+      return await beforeDeadline(
+        (async () => {
+          const instance = await getGcpInstance(target, name);
+          if (!instance) return insertEnded;
+          if (metadataValue(instance, CREATE_ID_METADATA_KEY) !== createId) {
+            return true;
+          }
+          await startGcpDelete(target, name);
+          return true;
+        })(),
+        deadline,
+        "deleting the failed VM",
+      );
+    } catch (cleanup) {
+      ctx.logger.warn(
+        { err: cleanup, instance: name },
+        "Could not delete a failed GCP VM",
+      );
+      return false;
+    }
+  };
 
+  // The insert's operation, once Compute Engine has answered with it.
+  let insert: GcpOperation | undefined;
   try {
-    await withStepContext("gcp create: insert", () =>
-      beforeDeadline(
-        runOperation(target, "POST", `${target.zonePath}/instances`, {
-          json: body,
-        }),
+    await withStepContext("gcp create: insert", async () => {
+      insert = await beforeDeadline(
+        requestJson(
+          target,
+          operationSchema,
+          "POST",
+          `${target.zonePath}/instances`,
+          // One request id for every try, so Compute Engine makes one VM.
+          { json: body, query: { requestId: randomUUID() }, repeatable: true },
+        ),
+        workUntil,
+        "sending the insert",
+      );
+      await beforeDeadline(
+        waitForOperation(target, insert),
         workUntil,
         "creating the VM",
-      ),
-    );
+      );
+    });
   } catch (error) {
-    // A 4xx before the operation started made no VM. Anything else may
-    // have: we picked the name, so delete by it.
-    if (!(error instanceof GcpApiError && error.status < 500)) {
-      if (!(await deleteFailed())) {
+    // A 4xx answer to the insert made no VM (a 409 is another VM by that
+    // name). Anything else may have made one. Compute Engine cannot clear a
+    // running VM's time limit, so there is no delete deadline to guard a
+    // create cut off here: an insert still running gets the reserve to end
+    // before its VM is deleted, and one that does not end in time leaves
+    // the VM named for the caller.
+    const refused = causeOf(error, GcpApiError);
+    if (!(refused && refused.status < 500 && insert === undefined)) {
+      const ended =
+        causeOf(error, GcpOperationError) !== undefined ||
+        (insert !== undefined &&
+          (await operationEnds(target, insert, deadline - 20_000)));
+      if (!(await cleanUp(ended))) {
         throw new SandboxLeftBehindError(name, error);
       }
     }
@@ -255,7 +299,11 @@ export async function createGcpSandbox(
   }
   try {
     await withStepContext("gcp create: wait for SSH", () =>
-      waitForGcpSsh(target, name, Math.max(0, workUntil - Date.now())),
+      beforeDeadline(
+        waitForGcpSsh(target, name, Math.max(0, workUntil - Date.now())),
+        workUntil,
+        "waiting for SSH",
+      ),
     );
     await withStepContext("gcp create: sudo log", () =>
       beforeDeadline(
@@ -265,7 +313,7 @@ export async function createGcpSandbox(
       ),
     );
   } catch (error) {
-    if (await deleteFailed()) throw error;
+    if (await cleanUp(true)) throw error;
     throw new SandboxLeftBehindError(name, error);
   }
   return {
@@ -284,11 +332,44 @@ export async function createGcpSandbox(
  * `amika` sudo, so this is the only rig-user setup a VM needs.
  */
 async function quietSudo(target: GcpTarget, name: string): Promise<void> {
-  const result = await execGcpCommand(target, name, sudoNoLogScript());
+  // The script skips a rule visudo refuses, and exits 0 either way; the
+  // last line fails the create when the rule is not in place.
+  const result = await execGcpCommand(
+    target,
+    name,
+    `${sudoNoLogScript()}\nsudo -n test -f /etc/sudoers.d/89-amika-no-log`,
+  );
   if (result.exitCode !== 0) {
     throw new Error(
       `Could not turn off the sudo log on GCP VM ${name}: ${result.stderr.trim() || result.stdout.trim()}`,
     );
+  }
+}
+
+/** `error`, or the first error in its `cause` chain, that is a `type`. */
+function causeOf<T>(
+  error: unknown,
+  type: abstract new (...args: never[]) => T,
+): T | undefined {
+  for (let e = error; e instanceof Error; e = e.cause) {
+    if (e instanceof type) return e;
+  }
+  return undefined;
+}
+
+/** Whether `op` ends (in success or error) by `until`. */
+async function operationEnds(
+  target: GcpTarget,
+  op: GcpOperation,
+  until: number,
+): Promise<boolean> {
+  const left = until - Date.now();
+  if (left <= 0) return false;
+  try {
+    await beforeDeadline(waitForOperation(target, op, left), until, "");
+    return true;
+  } catch (error) {
+    return causeOf(error, GcpOperationError) !== undefined;
   }
 }
 

@@ -50,6 +50,19 @@ The project needs the `default` VPC network.
   refuses a server that shows any other key. Nothing is trusted on first
   use.
 - **Readiness.** Create and start return once SSH runs a command.
+- **Create budget.** Create ends within 240 seconds, keeping 65 of them to
+  clean up a failure, since the control plane runs it in a request with a
+  300-second limit. Cleanup deletes the VM only when its `amika-create-id`
+  is this create's, so it never deletes a VM another create made. Compute
+  Engine refuses to change a running VM's time limit, so a VM cannot be
+  created with a delete deadline that a finished create then clears, as
+  on boat and Runtime. Instead, an insert cut off by the budget gets the
+  reserve to finish before its VM is deleted, and when it does not finish
+  in time the create fails naming the VM (`SandboxLeftBehindError`), so
+  the caller can delete it later.
+- **Sudo log.** Provisioning runs commands through `sudo` with secrets in
+  their environment. Create installs the same no-log sudoers rule as the
+  other providers, and fails when it is not in place.
 - **Stop and start.** `stop` powers the VM off (`TERMINATED`); the disk
   stays. Compute Engine has no idle timer, so `autoStopInterval` is ignored.
 - **Exec.** `bash -lc` over SSH, with stdin and streaming. A command runs at
