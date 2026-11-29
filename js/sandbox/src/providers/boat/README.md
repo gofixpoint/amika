@@ -36,8 +36,10 @@ image) or the name of a saved snapshot in the account.
   `provider.account.sizes()` asks `GET /limits` which types the account may
   start.
 - **Deadline.** boat stops a sandbox at a fixed deadline that commands do
-  not extend, so create asks for none (`ttlSeconds: null`). A free trial
-  refuses that; there create asks for two hours, the most a trial allows.
+  not extend. Create starts each sandbox with a 30-minute deadline, so one
+  whose create is cut off (the caller's request time runs out) stops by
+  itself, and clears it as its last step. A free trial refuses no
+  deadline; there the rig keeps two hours, the most a trial allows.
   `autoStopInterval` is not used: boat has no idle timer.
 - **Secrets.** Create sets `noEnv`, so the sandbox gets none of the boat
   account's own secrets or CLI key. It also sets `monitoring: false`, so

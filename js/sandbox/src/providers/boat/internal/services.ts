@@ -135,7 +135,10 @@ export function hostedPorts(listing: string): number[] {
   const ports = new Set<number>();
   for (const line of listing.split("\n")) {
     const url = /-(\d{1,5})\.on\.boat\.dev/.exec(line);
-    if (!url || !/\samika:\S/.test(line)) continue;
+    // The title is the last column, after the URL and any `(…)` flags.
+    const amikaTitle =
+      /\.on\.boat\.dev\S*(?:\s+\([^)]*\))*\s+amika:\S+\s*$/.test(line);
+    if (!url || !amikaTitle) continue;
     const port = Number(url[1]);
     if (Number.isInteger(port) && port > 0 && port < 65536) ports.add(port);
   }

@@ -139,7 +139,7 @@ describe("send", () => {
 });
 
 describe("createBoatSandbox", () => {
-  it("creates with no env, no deadline and no monitoring, waits, and makes the rig user", async () => {
+  it("creates with no env, a guard deadline it clears at the end, and no monitoring", async () => {
     const requests: Array<{ method: string; url: string; body: unknown }> = [];
     vi.stubGlobal(
       "fetch",
@@ -182,7 +182,8 @@ describe("createBoatSandbox", () => {
       name: "rig--sbx_1",
       noEnv: true,
       monitoring: false,
-      ttlSeconds: null,
+      // Stops a sandbox whose create is cut off; cleared once it is done.
+      ttlSeconds: 1800,
       type: "small",
       labels: {
         "amika-org-id": "org_1",
@@ -195,6 +196,56 @@ describe("createBoatSandbox", () => {
     expect((command?.body as { command: string }).command).toMatch(
       /^bash -c .*useradd/s,
     );
+    const last = requests[requests.length - 1];
+    expect(last).toMatchObject({
+      method: "PATCH",
+      body: { ttlSeconds: null },
+    });
+    expect(last.url).toMatch(/\/sandboxes\/bx_1$/);
+  });
+
+  it("keeps the trial's longest deadline where a trial refuses none", async () => {
+    const patches: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (init.method === "PATCH") {
+          const body = JSON.parse(String(init.body));
+          patches.push(body);
+          return body.ttlSeconds === null
+            ? json(
+                {
+                  ok: false,
+                  code: "trial_auto_stop_required",
+                  error: { code: "trial_auto_stop_required" },
+                },
+                400,
+              )
+            : json({ sandbox: { id: "bx_1", name: "n", state: "ready" } });
+        }
+        if (init.method === "POST" && url.endsWith("/sandboxes")) {
+          return json(
+            { sandbox: { id: "bx_1", name: "n", state: "ready" } },
+            202,
+          );
+        }
+        if (url.endsWith("/sandboxes/bx_1")) {
+          return json({ sandbox: { id: "bx_1", name: "n", state: "ready" } });
+        }
+        if (url.endsWith("/commands")) {
+          return new Response(
+            `${JSON.stringify({ type: "exit", exitCode: 0 })}\n`,
+          );
+        }
+        throw new Error(`unexpected ${url}`);
+      }),
+    );
+    await createBoatSandbox(ctx, CONFIG, {
+      name: "rig",
+      snapshot: "ubuntu-24.04",
+      services: [],
+    });
+    expect(patches).toEqual([{ ttlSeconds: null }, { ttlSeconds: 7200 }]);
   });
 });
 
@@ -506,6 +557,7 @@ describe("services", () => {
           "4000  (pending) (gated) (down)                     amika:x",
           // Hosted by the account itself, not by Amika.
           "8080  https://bx-abc-8080.on.boat.dev  my-dashboard",
+          "8081  https://bx-abc-8081.on.boat.dev (gated) notes amika:web",
         ].join("\n"),
       ),
     ).toEqual([3000, 60999]);

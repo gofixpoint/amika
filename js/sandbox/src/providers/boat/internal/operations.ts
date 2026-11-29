@@ -65,14 +65,25 @@ const SETTLE_TIMEOUT_MS = 10 * 60_000;
 const POLL_INTERVAL_MS = 2_000;
 
 /**
- * How long create may keep trying, in all. The control plane runs a create
- * in a request with a 300-second limit, and the clean-up after a failed
- * create must fit in it too.
+ * How long all of create may take. The control plane runs a create in a
+ * request with a 300-second limit, which also holds the work around it.
  */
-const CREATE_BUDGET_MS = 200_000;
+const CREATE_TOTAL_MS = 240_000;
+/** Kept back from the create budget for the clean-up after a failure. */
+const CREATE_CLEANUP_RESERVE_MS = 40_000;
 /** The most one create try may take; with `failFast` boat answers in ~1.5 s. */
 const CREATE_REQUEST_TIMEOUT_MS = 60_000;
+/** A try needs at least this long, or boat may make the sandbox unanswered. */
+const CREATE_MIN_TRY_MS = 10_000;
 const CREATE_RESEND_WAIT_MS = 3_000;
+/** Each clean-up request after a failed create: short, and tried twice. */
+const CLEANUP_REQUEST = { timeoutMs: 15_000, maxAttempts: 2 } as const;
+/**
+ * The deadline a sandbox is created with: if the create is cut off before
+ * it ends (the request's time runs out), nothing records the sandbox, and
+ * the deadline stops it. A finished create clears it.
+ */
+const CREATE_GUARD_TTL_S = 1800;
 
 /** A boat machine type and its size. */
 export interface BoatType {
@@ -150,7 +161,7 @@ export async function createBoatSandbox(
     }),
     noEnv: true,
     monitoring: false,
-    ttlSeconds: null,
+    ttlSeconds: CREATE_GUARD_TTL_S,
     // Never shared with the boat organization's members, not even before
     // the sandbox has a machine.
     visibility: "private",
@@ -167,9 +178,10 @@ export async function createBoatSandbox(
     "Creating boat sandbox",
   );
 
+  const deadline = Date.now() + CREATE_TOTAL_MS;
   /** Delete a failed sandbox; false when the delete failed. */
   const deleteFailed = (id: string): Promise<boolean> =>
-    deleteBoatSandbox(config, id).then(
+    deleteBoatSandbox(config, id, CLEANUP_REQUEST).then(
       () => true,
       (cleanup: unknown) => {
         ctx.logger.warn(
@@ -182,7 +194,11 @@ export async function createBoatSandbox(
 
   let sandbox: BoatSandbox;
   try {
-    sandbox = await postCreate(config, body);
+    sandbox = await postCreate(
+      config,
+      body,
+      deadline - CREATE_CLEANUP_RESERVE_MS,
+    );
   } catch (error) {
     // An earlier try may have made a sandbox whatever the last answer
     // was. The caller gets no id, so find any by its create id and delete
@@ -192,6 +208,7 @@ export async function createBoatSandbox(
       found = await listManagedSandboxes(
         config,
         `${CREATE_ID_LABEL}=${createId}`,
+        CLEANUP_REQUEST,
       );
     } catch (cleanup) {
       ctx.logger.warn(
@@ -200,6 +217,9 @@ export async function createBoatSandbox(
       );
     }
     for (const left of found) {
+      // The filter already asks for this create id; check it anyway, so a
+      // listing that ignored it can never delete another rig.
+      if (left.labels?.[CREATE_ID_LABEL] !== createId) continue;
       if (!(await deleteFailed(left.id))) {
         throw new SandboxLeftBehindError(left.id, error);
       }
@@ -209,10 +229,18 @@ export async function createBoatSandbox(
   const id = sandbox.id;
   try {
     await withStepContext("boat create: wait until ready", () =>
-      waitForState(config, id, READY_STATES),
+      waitForState(
+        config,
+        id,
+        READY_STATES,
+        deadline - CREATE_CLEANUP_RESERVE_MS,
+      ),
     );
     await withStepContext("boat create: rig user", () =>
       rigUserOps(boatShell(config, id)).ensureRigUser(),
+    );
+    await withStepContext("boat create: deadline", () =>
+      clearGuardDeadline(config, id),
     );
   } catch (error) {
     if (await deleteFailed(id)) throw error;
@@ -232,49 +260,39 @@ const createResponseSchema = z.object({ sandbox: sandboxSchema });
 
 /**
  * Post a create, and settle any answer that leaves its outcome unknown,
- * within `CREATE_BUDGET_MS`. Every try sends the same `Idempotency-Key`,
- * so boat binds at most one sandbox to it and answers a resend with that
- * sandbox. A lost answer (network error, timeout, 5xx), a create still in
- * progress under the key, and `no_ready_machine` (with `failFast`, nothing
- * made) are tried again until boat answers or the budget runs out. On a
- * free trial, create retries with the trial's longest deadline, under a
- * new key, since the body changes.
+ * by `deadline`. Every try sends the same `Idempotency-Key`, so boat binds
+ * at most one sandbox to it and answers a resend with that sandbox. A lost
+ * answer (network error, timeout, 5xx), a create still in progress under
+ * the key, `no_ready_machine` (with `failFast`, nothing made), and a short
+ * start limit (429) are tried again while a whole try still fits.
  */
 async function postCreate(
   config: BoatConfig,
   body: Record<string, unknown>,
+  deadline: number,
 ): Promise<BoatSandbox> {
-  let json = body;
-  let key = randomUUID();
-  const deadline = Date.now() + CREATE_BUDGET_MS;
+  const key = randomUUID();
   for (;;) {
-    const left = deadline - Date.now();
     try {
       return (
         await requestJson(config, createResponseSchema, "POST", "/sandboxes", {
-          json,
+          json: body,
           idempotent: true,
           idempotencyKey: key,
-          timeoutMs: Math.max(1_000, Math.min(left, CREATE_REQUEST_TIMEOUT_MS)),
-          // This loop retries, within the budget; `send` must not too.
+          timeoutMs: Math.min(deadline - Date.now(), CREATE_REQUEST_TIMEOUT_MS),
+          // This loop retries, within the deadline; `send` must not too.
           maxAttempts: 1,
         })
       ).sandbox;
     } catch (error) {
-      if (
-        error instanceof BoatApiError &&
-        error.code === "trial_auto_stop_required" &&
-        json === body
-      ) {
-        json = { ...body, ttlSeconds: TRIAL_TTL_SECONDS };
-        key = randomUUID();
-        continue;
-      }
       const wait =
         error instanceof BoatApiError && error.retryAfterSeconds != null
           ? error.retryAfterSeconds * 1000
           : CREATE_RESEND_WAIT_MS;
-      if (!isRetriableCreateError(error) || Date.now() + wait >= deadline) {
+      if (
+        !isRetriableCreateError(error) ||
+        Date.now() + wait + CREATE_MIN_TRY_MS > deadline
+      ) {
         throw error;
       }
       await new Promise((r) => setTimeout(r, wait));
@@ -284,17 +302,51 @@ async function postCreate(
 
 /**
  * Whether to try a failed create again: an answer that leaves the outcome
- * unknown (no answer, a 5xx, a create still in progress under its key),
- * or boat's word that it made nothing for now (`no_ready_machine`, a 5xx;
- * a start limit, 429, whose wait `postCreate` keeps within its budget).
+ * unknown (no answer or a timeout, a 5xx, a create still in progress under
+ * its key), or boat's word that it made nothing for now
+ * (`no_ready_machine`, a 5xx; a start limit, 429). An answer that cannot
+ * be read (a changed body) is not one to resend.
  */
 function isRetriableCreateError(error: unknown): boolean {
-  if (!(error instanceof BoatApiError)) return true;
-  return (
-    error.status >= 500 ||
-    error.status === 429 ||
-    error.code === IDEMPOTENCY_IN_PROGRESS
-  );
+  if (error instanceof BoatApiError) {
+    return (
+      error.status >= 500 ||
+      error.status === 429 ||
+      error.code === IDEMPOTENCY_IN_PROGRESS
+    );
+  }
+  // `fetch` fails with a TypeError, and a timeout aborts with a DOMException.
+  return error instanceof TypeError || error instanceof DOMException;
+}
+
+/**
+ * Drop the deadline a sandbox was created with, as the last step of a
+ * create that finished. A free trial refuses a sandbox with none; there
+ * it gets the trial's longest instead.
+ */
+async function clearGuardDeadline(
+  config: BoatConfig,
+  sandboxId: string,
+): Promise<void> {
+  const patch = async (ttlSeconds: number | null) => {
+    const res = await send(config, "PATCH", sandboxPath(sandboxId), {
+      json: { ttlSeconds },
+      repeatable: true,
+    });
+    await res.body?.cancel();
+  };
+  try {
+    await patch(null);
+  } catch (error) {
+    if (
+      error instanceof BoatApiError &&
+      error.code === "trial_auto_stop_required"
+    ) {
+      await patch(TRIAL_TTL_SECONDS);
+      return;
+    }
+    throw error;
+  }
 }
 
 const sandboxInfoSchema = z.object({ sandbox: sandboxSchema });
@@ -324,8 +376,9 @@ async function waitForState(
   config: BoatConfig,
   sandboxId: string,
   wanted: ReadonlySet<string>,
+  until: number = Date.now() + SETTLE_TIMEOUT_MS,
 ): Promise<void> {
-  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+  const deadline = until;
   for (;;) {
     const sandbox = await getBoatSandbox(config, sandboxId);
     if (!sandbox) throw new Error(`boat sandbox ${sandboxId} is gone`);
@@ -360,6 +413,7 @@ const deletionSchema = z.object({
 export async function deleteBoatSandbox(
   config: BoatConfig,
   sandboxId: string,
+  request: { timeoutMs?: number; maxAttempts?: number } = {},
 ): Promise<void> {
   let operation: { id: string; status: string };
   try {
@@ -370,7 +424,7 @@ export async function deleteBoatSandbox(
         "DELETE",
         sandboxPath(sandboxId),
         // boat refuses a delete that does not name the sandbox again.
-        { headers: { "X-Ascii-Confirm-Delete": sandboxId } },
+        { headers: { "X-Ascii-Confirm-Delete": sandboxId }, ...request },
       )
     ).operation;
   } catch (error) {
@@ -478,6 +532,7 @@ const MAX_LIST_PAGES = 1000;
 async function listManagedSandboxes(
   config: BoatConfig,
   extraLabel?: string,
+  request: { timeoutMs?: number; maxAttempts?: number } = {},
 ): Promise<BoatSandbox[]> {
   const all: BoatSandbox[] = [];
   let cursor: string | undefined;
@@ -491,6 +546,7 @@ async function listManagedSandboxes(
       sandboxListSchema,
       "GET",
       `/sandboxes?${query.toString()}`,
+      request,
     );
     all.push(...res.sandboxes);
     if (!res.pageInfo?.hasMore || !res.pageInfo.nextCursor) return all;
