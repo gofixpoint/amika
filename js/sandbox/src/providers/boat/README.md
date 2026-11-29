@@ -61,8 +61,9 @@ image) or the name of a saved snapshot in the account.
   the flag, so its URL carries no token and SSH can reach it. boat also
   opens a public port on the sandbox's IP address, where amikad answers in
   plain HTTP: the same routes behind the same connect token, but no client
-  dials it there, and the token only ever goes to the HTTPS URL. boat's API cannot unhost a port, so route reconcile runs the
-  in-sandbox `host hide` for ports Amika hosted that no service wants.
+  dials it there, and the token only ever goes to the HTTPS URL. boat's
+  API cannot unhost a port, so route reconcile runs the in-sandbox
+  `host hide` for ports Amika hosted that no service wants.
 - **Snapshots.** Saved snapshots hold the disk only. Names follow boat's
   rules (`internal/names.ts`); the name is the bootable handle.
 - **Not supported:** minted SSH access (boat cannot remove an SSH key it

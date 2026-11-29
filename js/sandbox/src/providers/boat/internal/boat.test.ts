@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -783,9 +789,21 @@ describe("hosting a service that authenticates itself", () => {
 });
 
 describe("hostCommand", () => {
+  const made: string[] = [];
+  /** A temp dir, removed after each test. */
+  const tempDir = (prefix: string) => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    made.push(dir);
+    return dir;
+  };
+  afterEach(() => {
+    for (const dir of made.splice(0))
+      rmSync(dir, { recursive: true, force: true });
+  });
+
   /** Run `hostCommand(args)` in bash with `getent` answering `home`. */
   function run(args: string, home: string) {
-    const bin = mkdtempSync(join(tmpdir(), "boat-bin-"));
+    const bin = tempDir("boat-bin-");
     writeFileSync(
       join(bin, "getent"),
       `#!/bin/sh\n[ -n "${home}" ] && echo "user:x:1000:1000::${home}:/bin/bash"\n`,
@@ -798,7 +816,7 @@ describe("hostCommand", () => {
   }
 
   it("runs boat's host from the login user's home, with that home as HOME", () => {
-    const home = mkdtempSync(join(tmpdir(), "boat-home-"));
+    const home = tempDir("boat-home-");
     mkdirSync(join(home, ".ascii"));
     writeFileSync(join(home, ".ascii", "host"), '#!/bin/sh\necho "$HOME|$*"\n');
     chmodSync(join(home, ".ascii", "host"), 0o755);
