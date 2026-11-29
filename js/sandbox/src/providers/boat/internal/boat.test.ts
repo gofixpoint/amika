@@ -9,7 +9,7 @@ import {
   deleteBoatSandbox,
   mapBoatSandboxState,
 } from "./operations";
-import { hostedPorts, refreshBoatUrls, syncBoatRoutes } from "./services";
+import { hostedPorts, syncBoatRoutes } from "./services";
 import { collectFrames, exitCodeOf, runBoatScript } from "./shell";
 
 const CONFIG = { apiKey: "boat_test", apiUrl: "https://boat.test/api/v1" };
