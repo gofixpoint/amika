@@ -7,7 +7,13 @@ import {
   idlePauseSeconds,
   mapRuntimeSandboxState,
 } from "./operations";
-import { tokenUrl } from "./services";
+import { SandboxLeftBehindError } from "../../provider";
+import {
+  formatPorts,
+  parsePorts,
+  syncRuntimeRoutes,
+  tokenUrl,
+} from "./services";
 import { exitCodeOf, foldEvents } from "./shell";
 
 const CONFIG = { apiKey: "rtkey_test", apiUrl: "https://rt.test" };
@@ -20,14 +26,56 @@ async function* lines(...events: object[]): AsyncGenerator<string> {
   for (const event of events) yield JSON.stringify(event);
 }
 
+/** `events`, then a broken connection. */
+async function* broken(...events: object[]): AsyncGenerator<string> {
+  yield* lines(...events);
+  throw new TypeError("terminated");
+}
+
 function sink() {
-  const out = { stdout: "", stderr: "" };
+  const out = { stdout: "", stderr: "", dropped: 0 };
   return {
     out,
     stdout: (c: string) => (out.stdout += c),
     stderr: (c: string) => (out.stderr += c),
+    dropped: (n: number) => (out.dropped += n),
   };
 }
+
+interface Sent {
+  method: string;
+  url: URL;
+  body: unknown;
+  headers: Record<string, string>;
+}
+
+/** Stub `fetch` with `handler`, and record every request. */
+function fakeRuntime(
+  handler: (req: Sent) => Response | Promise<Response>,
+): Sent[] {
+  const sent: Sent[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init: RequestInit) => {
+      const req = {
+        method: init.method ?? "GET",
+        url: new URL(url),
+        body: init.body ? JSON.parse(String(init.body)) : undefined,
+        headers: init.headers as Record<string, string>,
+      };
+      sent.push(req);
+      return handler(req);
+    }),
+  );
+  return sent;
+}
+
+const json = (body: unknown, status = 200, headers?: Record<string, string>) =>
+  new Response(JSON.stringify(body), { status, headers });
+const apiError = (status: number, code: string) =>
+  json({ error: { code, message: code } }, status);
+const exitOk = () =>
+  new Response(`${JSON.stringify({ type: "exit", exitCode: 0 })}\n`);
 
 describe("foldEvents", () => {
   it("folds output until exit", async () => {
@@ -42,7 +90,7 @@ describe("foldEvents", () => {
       s,
     );
     expect(end).toEqual({ kind: "exit", exitCode: 0 });
-    expect(s.out).toEqual({ stdout: "hi", stderr: "warn" });
+    expect(s.out).toEqual({ stdout: "hi", stderr: "warn", dropped: 0 });
   });
 
   it("hands back a cut stream's process and cursor", async () => {
@@ -58,6 +106,49 @@ describe("foldEvents", () => {
     await expect(
       foldEvents(lines({ type: "error", error: { code: "internal" } }), sink()),
     ).rejects.toThrow(/internal/);
+  });
+
+  it("follows an error event that says where to read on from", async () => {
+    expect(
+      await foldEvents(
+        lines({
+          type: "error",
+          error: { code: "internal", processId: "p1", cursor: 7 },
+        }),
+        sink(),
+      ),
+    ).toEqual({ kind: "continue", processId: "p1", cursor: 7 });
+  });
+
+  it("follows a broken stream from the end of the output read", async () => {
+    const s = sink();
+    const end = await foldEvents(
+      broken(
+        { type: "start", processId: "p1" },
+        { type: "stdout", data: "héllo", offset: 10 },
+      ),
+      s,
+    );
+    // "héllo" is 6 bytes.
+    expect(end).toEqual({ kind: "continue", processId: "p1", cursor: 16 });
+    expect(s.out.stdout).toBe("héllo");
+  });
+
+  it("rethrows a stream that broke before its process was named", async () => {
+    await expect(foldEvents(broken(), sink())).rejects.toThrow(/terminated/);
+  });
+
+  it("reports dropped output and reads on from where Runtime resumed", async () => {
+    const s = sink();
+    const end = await foldEvents(
+      broken(
+        { type: "start", processId: "p1" },
+        { type: "truncated", droppedBytes: 500, resumeAt: 900 },
+      ),
+      s,
+    );
+    expect(s.out.dropped).toBe(500);
+    expect(end).toEqual({ kind: "continue", processId: "p1", cursor: 900 });
   });
 });
 
@@ -138,6 +229,7 @@ describe("createRuntimeSandbox", () => {
             `${JSON.stringify({ type: "exit", exitCode: 0 })}\n`,
           );
         }
+        if (url.endsWith(":update")) return new Response("{}");
         throw new Error(`unexpected ${url}`);
       }),
     );
@@ -161,5 +253,161 @@ describe("createRuntimeSandbox", () => {
     const exec = requests[1].body as { cmd: string[] };
     expect(exec.cmd.slice(0, 2)).toEqual(["bash", "-c"]);
     expect(exec.cmd[2]).toContain("useradd");
+  });
+
+  const INPUT = {
+    name: "rig--sbx_9",
+    snapshot: "runtime",
+    services: [],
+  } as const;
+
+  it("gives the sandbox no secrets, and clears its delete guard last", async () => {
+    const sent = fakeRuntime((req) => {
+      if (req.url.pathname === "/v2/sandboxes") {
+        return json({ id: "sbx_1", state: "running" });
+      }
+      if (req.url.pathname.endsWith(":exec")) return exitOk();
+      if (req.url.pathname.endsWith(":update")) return json({});
+      throw new Error(`unexpected ${req.url.pathname}`);
+    });
+    await createRuntimeSandbox(ctx, CONFIG, { ...INPUT, services: [] });
+    expect(sent[0].body).toMatchObject({
+      secrets: [],
+      deleteAfterSeconds: 1800,
+    });
+    const last = sent[sent.length - 1];
+    expect(last.url.pathname).toBe("/v2/sandboxes/sbx_1:update");
+    expect(last.body).toEqual({ deleteAfterSeconds: 0 });
+  });
+
+  it("resends a create Runtime asks to retry, with the same key", async () => {
+    let creates = 0;
+    const sent = fakeRuntime((req) => {
+      if (req.url.pathname === "/v2/sandboxes" && req.method === "POST") {
+        creates++;
+        if (creates === 1) {
+          return json({ error: { code: "unavailable" } }, 503, {
+            "retry-after": "1",
+          });
+        }
+        return json({ id: "sbx_1", state: "running" });
+      }
+      if (req.url.pathname.endsWith(":exec")) return exitOk();
+      return json({});
+    });
+    await createRuntimeSandbox(ctx, CONFIG, { ...INPUT, services: [] });
+    const keys = sent
+      .filter((r) => r.url.pathname === "/v2/sandboxes")
+      .map((r) => r.headers["Idempotency-Key"]);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBe(keys[1]);
+  });
+
+  it("finds and deletes a sandbox a refused create made", async () => {
+    let createId = "";
+    const sent = fakeRuntime((req) => {
+      const path = req.url.pathname;
+      if (path === "/v2/sandboxes" && req.method === "POST") {
+        createId = (req.body as { labels: Record<string, string> }).labels[
+          "amika-create-id"
+        ];
+        return apiError(409, "conflict");
+      }
+      if (path === "/v2/sandboxes" && req.method === "GET") {
+        return json({
+          items: [
+            {
+              id: "sbx_ours",
+              state: "running",
+              labels: { "amika-create-id": createId },
+            },
+            // A listing that ignored the filter: never deleted.
+            {
+              id: "sbx_other",
+              state: "running",
+              labels: { "amika-create-id": "x" },
+            },
+          ],
+        });
+      }
+      if (req.method === "DELETE") return json({});
+      throw new Error(`unexpected ${req.method} ${path}`);
+    });
+    await expect(
+      createRuntimeSandbox(ctx, CONFIG, { ...INPUT, services: [] }),
+    ).rejects.toThrow(/conflict/);
+    const list = sent.find((r) => r.method === "GET");
+    expect(list?.url.searchParams.getAll("label")).toContain(
+      `amika-create-id:${createId}`,
+    );
+    expect(
+      sent.filter((r) => r.method === "DELETE").map((r) => r.url.pathname),
+    ).toEqual(["/v2/sandboxes/sbx_ours"]);
+  });
+
+  it("names a failed sandbox it could not delete", async () => {
+    fakeRuntime((req) => {
+      const path = req.url.pathname;
+      if (path === "/v2/sandboxes")
+        return json({ id: "sbx_1", state: "running" });
+      if (path.endsWith(":exec")) return apiError(400, "bad_request");
+      if (req.method === "DELETE") return apiError(500, "internal");
+      throw new Error(`unexpected ${req.method} ${path}`);
+    });
+    const failed = await createRuntimeSandbox(ctx, CONFIG, {
+      ...INPUT,
+      services: [],
+    }).catch((e: unknown) => e);
+    expect(failed).toBeInstanceOf(SandboxLeftBehindError);
+    expect((failed as SandboxLeftBehindError).providerSandboxId).toBe("sbx_1");
+  });
+});
+
+describe("syncRuntimeRoutes", () => {
+  it("parses and formats the owned-ports label", () => {
+    expect([...parsePorts("3000,abc,0,8080")]).toEqual([3000, 8080]);
+    expect(formatPorts([8080, 3000, 3000])).toBe("3000,8080");
+  });
+
+  it("deletes only the previews Amika owns, after rotating them", async () => {
+    const sent = fakeRuntime((req) => {
+      const path = req.url.pathname;
+      if (path === "/v2/sandboxes/sbx_1" && req.method === "GET") {
+        return json({
+          id: "sbx_1",
+          state: "running",
+          labels: {
+            "amika-preview-ports": "3000,4000",
+            "amika-managed": "true",
+            "runtime.owner": "kept by Runtime",
+          },
+        });
+      }
+      if (path === "/v2/previews") {
+        return json({
+          items: [3000, 4000, 5000].map((port) => ({
+            name: `${port}-abc.rt.dev`,
+            port,
+            url: `https://${port}-abc.rt.dev/`,
+          })),
+        });
+      }
+      return json({ name: "x", port: 1, url: "https://x/" });
+    });
+    await syncRuntimeRoutes(CONFIG, "sbx_1", [
+      { name: "web", containerPort: 3000, protocol: "tcp" } as never,
+    ]);
+    const calls = sent
+      .filter((r) => r.method !== "GET")
+      .map((r) => `${r.method} ${decodeURIComponent(r.url.pathname)}`);
+    expect(calls).toEqual([
+      "POST /v2/previews/4000-abc.rt.dev:rotate",
+      "DELETE /v2/previews/4000-abc.rt.dev",
+      "POST /v2/sandboxes/sbx_1:update",
+    ]);
+    const update = sent.find((r) => r.url.pathname.endsWith(":update"));
+    expect(update?.body).toEqual({
+      labels: { "amika-preview-ports": "3000", "amika-managed": "true" },
+    });
   });
 });

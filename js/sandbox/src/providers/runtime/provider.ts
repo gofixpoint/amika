@@ -28,7 +28,7 @@ import {
   RUNTIME_URL_TTL_S,
   syncRuntimeRoutes,
 } from "./internal/services";
-import { runtimeShell } from "./internal/shell";
+import { removeRuntimeStagedFiles, runtimeShell } from "./internal/shell";
 import {
   captureRuntimeSnapshot,
   deleteRuntimeSnapshot,
@@ -80,6 +80,9 @@ export default defineProvider(runtimeCapabilities, (config: RuntimeConfig) => {
       capture: (id, name) => captureRuntimeSnapshot(config, id, name),
       // No env at create; env vars live in files the scrub can remove.
       isEnvScrubbable: () => Promise.resolve(true),
+      // Staged files may hold secrets on their way in; keep none in a
+      // snapshot.
+      removeInjectedSecrets: (id) => removeRuntimeStagedFiles(config, id),
     },
   };
 });

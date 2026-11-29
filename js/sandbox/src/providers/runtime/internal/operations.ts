@@ -14,6 +14,8 @@
  *   a label.
  * - **User.** Runtime logs in as `runtime`. Create makes the `amika` rig
  *   user (`../../shared/rig-user.ts`) before it returns.
+ * - **Secrets.** Create passes `secrets: []`, so the sandbox gets none of
+ *   the Runtime project's secrets.
  */
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -21,10 +23,11 @@ import { SANDBOX_ORG_ID_LABEL } from "../../../constants";
 import type { SandboxCtx } from "../../../logger";
 import type { SandboxStatus } from "../../../sandbox-status";
 import { withStepContext } from "../../../util/errorutils";
-import type {
-  CreateSandboxProviderInput,
-  CreatedProviderSandbox,
-  ProviderSandboxListing,
+import {
+  SandboxLeftBehindError,
+  type CreateSandboxProviderInput,
+  type CreatedProviderSandbox,
+  type ProviderSandboxListing,
 } from "../../provider";
 import { rigUserOps } from "../../shared/rig-user";
 import type { RuntimeConfig } from "../config";
@@ -36,6 +39,7 @@ import {
   sandboxSchema,
   send,
   type RuntimeSandbox,
+  type SendOptions,
 } from "./client";
 import { runtimeShell } from "./shell";
 
@@ -53,8 +57,31 @@ const MAX_IDLE_PAUSE_S = 86_400;
 /** The longest one long-poll (`?wait=`) holds, in seconds. */
 const LONG_POLL_S = 60;
 
-/** How long a create, resume, or pause may take to settle. */
+/** How long a resume or pause may take to settle. */
 const SETTLE_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * How long all of create may take. The control plane runs a create in a
+ * request with a 300-second limit, which also holds the work around it.
+ */
+const CREATE_TOTAL_MS = 240_000;
+/**
+ * Kept back from the create budget for the clean-up after a failure: a
+ * lookup and a delete of two short tries each.
+ */
+const CREATE_CLEANUP_RESERVE_MS = 65_000;
+/** A try needs at least this long, or Runtime may make the sandbox unanswered. */
+const CREATE_MIN_TRY_MS = 10_000;
+const CREATE_RESEND_WAIT_MS = 3_000;
+/** Each clean-up request after a failed create: short, and tried twice. */
+const CLEANUP_REQUEST = { timeoutMs: 15_000, maxAttempts: 2 } as const;
+/**
+ * The delete deadline a sandbox is created with: if the create is cut off
+ * before it ends (the request's time runs out), nothing records the
+ * sandbox, and Runtime deletes it at the deadline. A finished create
+ * clears it.
+ */
+const CREATE_GUARD_S = 1800;
 
 /**
  * Map Amika's idle-stop interval (minutes) to `idlePauseSeconds`.
@@ -72,8 +99,9 @@ export function idlePauseSeconds(
 }
 
 /**
- * Create a sandbox, wait until it runs, and make the `amika` user. A
- * sandbox that fails on the way is deleted.
+ * Create a sandbox, wait until it runs, and make the `amika` user, within
+ * {@link CREATE_TOTAL_MS}. A sandbox that fails on the way is deleted; one
+ * that cannot be is named in a {@link SandboxLeftBehindError}.
  */
 export async function createRuntimeSandbox(
   ctx: SandboxCtx,
@@ -90,6 +118,10 @@ export async function createRuntimeSandbox(
       [MANAGED_LABEL]: "true",
     },
     user: "runtime",
+    // None of the Runtime project's secrets: left out, Runtime gives the
+    // sandbox every secret whose scope admits it.
+    secrets: [],
+    deleteAfterSeconds: CREATE_GUARD_S,
     ...(input.snapshot && input.snapshot !== RUNTIME_DEFAULT_IMAGE
       ? { image: input.snapshot }
       : {}),
@@ -107,33 +139,48 @@ export async function createRuntimeSandbox(
     "Creating Runtime sandbox",
   );
 
-  const deleteFailed = (id: string) =>
-    deleteRuntimeSandbox(config, id).catch((cleanup: unknown) =>
-      ctx.logger.warn(
-        { err: cleanup, sandboxId: id },
-        "Could not delete a failed Runtime sandbox",
-      ),
+  const deadline = Date.now() + CREATE_TOTAL_MS;
+  const workUntil = deadline - CREATE_CLEANUP_RESERVE_MS;
+  /** Delete a failed sandbox; false when the delete failed. */
+  const deleteFailed = (id: string): Promise<boolean> =>
+    deleteRuntimeSandbox(config, id, CLEANUP_REQUEST).then(
+      () => true,
+      (cleanup: unknown) => {
+        ctx.logger.warn(
+          { err: cleanup, sandboxId: id },
+          "Could not delete a failed Runtime sandbox",
+        );
+        return false;
+      },
     );
 
   let sandbox: RuntimeSandbox;
   try {
-    sandbox = await requestJson(config, sandboxSchema, "POST", "/sandboxes", {
-      json: body,
-      // Create returns once the sandbox runs.
-      timeoutMs: SETTLE_TIMEOUT_MS,
-    });
+    sandbox = await postCreate(config, body, workUntil);
   } catch (error) {
-    if (!(error instanceof RuntimeApiError && error.status < 500)) {
-      // We do not know if Runtime made the sandbox. The caller gets no id,
-      // so find it by its create id and delete it.
-      await listManaged(config, `${CREATE_ID_LABEL}:${createId}`)
-        .then((found) => Promise.all(found.map((s) => deleteFailed(s.id))))
-        .catch((cleanup: unknown) =>
-          ctx.logger.warn(
-            { err: cleanup },
-            "Could not look for a sandbox after a failed Runtime create",
-          ),
-        );
+    // An earlier try may have made a sandbox whatever the last answer
+    // was. The caller gets no id, so find any by its create id and delete
+    // it; one that cannot be deleted is named for the caller to delete.
+    let found: RuntimeSandbox[] = [];
+    try {
+      found = await listManaged(
+        config,
+        `${CREATE_ID_LABEL}:${createId}`,
+        CLEANUP_REQUEST,
+      );
+    } catch (cleanup) {
+      ctx.logger.warn(
+        { err: cleanup },
+        "Could not look for a sandbox after a failed Runtime create",
+      );
+    }
+    for (const left of found) {
+      // The filter already asks for this create id; check it anyway, so a
+      // listing that ignored it can never delete another rig.
+      if (left.labels?.[CREATE_ID_LABEL] !== createId) continue;
+      if (!(await deleteFailed(left.id))) {
+        throw new SandboxLeftBehindError(left.id, error);
+      }
     }
     throw error;
   }
@@ -141,15 +188,26 @@ export async function createRuntimeSandbox(
   try {
     if (sandbox.state !== "running") {
       await withStepContext("runtime create: wait until running", () =>
-        waitWhile(config, id, "starting", "running"),
+        beforeDeadline(
+          waitWhile(config, id, "starting", "running", workUntil),
+          workUntil,
+          `waiting for Runtime sandbox ${id} to run`,
+        ),
       );
     }
     await withStepContext("runtime create: rig user", () =>
-      rigUserOps(runtimeShell(config, id)).ensureRigUser(),
+      beforeDeadline(
+        rigUserOps(runtimeShell(config, id)).ensureRigUser(),
+        workUntil,
+        `making the rig user in Runtime sandbox ${id}`,
+      ),
+    );
+    await withStepContext("runtime create: clear the delete guard", () =>
+      clearDeleteGuard(config, id, workUntil),
     );
   } catch (error) {
-    await deleteFailed(id);
-    throw error;
+    if (await deleteFailed(id)) throw error;
+    throw new SandboxLeftBehindError(id, error);
   }
   return {
     provider: "runtime",
@@ -159,6 +217,113 @@ export async function createRuntimeSandbox(
     // `/etc/environment`.
     envVars: {},
   };
+}
+
+/**
+ * Post a create by `until`, resending while the outcome is unknown. Every
+ * try sends the same `Idempotency-Key`, so Runtime makes at most one
+ * sandbox for it and answers a resend with that sandbox. A lost answer (a
+ * network error, a time out, a 5xx) and an answer Runtime marks retryable
+ * (a 429 with `Retry-After`, a 503) are tried again while a whole try
+ * still fits.
+ */
+async function postCreate(
+  config: RuntimeConfig,
+  body: Record<string, unknown>,
+  until: number,
+): Promise<RuntimeSandbox> {
+  const key = randomUUID();
+  for (;;) {
+    try {
+      // Create answers once the sandbox runs, so a try may take all the
+      // time left.
+      return await requestJson(config, sandboxSchema, "POST", "/sandboxes", {
+        json: body,
+        idempotencyKey: key,
+        timeoutMs: until - Date.now(),
+        // This loop retries, within `until`; `send` must not too.
+        maxAttempts: 1,
+      });
+    } catch (error) {
+      const wait =
+        error instanceof RuntimeApiError && error.retryAfterSeconds != null
+          ? error.retryAfterSeconds * 1000
+          : CREATE_RESEND_WAIT_MS;
+      if (
+        !isRetriableCreateError(error) ||
+        Date.now() + wait + CREATE_MIN_TRY_MS > until
+      ) {
+        throw error;
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
+
+/**
+ * Whether to resend a failed create: an answer that leaves the outcome
+ * unknown (none, a time out, a 5xx), or one Runtime marks retryable. A
+ * refusal (any other 4xx) and an answer that cannot be read are not.
+ */
+function isRetriableCreateError(error: unknown): boolean {
+  if (error instanceof RuntimeApiError) {
+    return error.status >= 500 || error.retryable;
+  }
+  // `fetch` fails with a TypeError, and a timeout aborts with a DOMException.
+  return error instanceof TypeError || error instanceof DOMException;
+}
+
+/**
+ * Request limits that keep one request, with its tries, within `until`.
+ * Throws when no time is left.
+ */
+function budgetedRequest(until: number): {
+  timeoutMs: number;
+  maxAttempts: number;
+} {
+  const left = until - Date.now();
+  if (left <= 0) throw new Error("Runtime create ran out of time");
+  // Two tries, each within half of what is left, so a blip does not fail
+  // the create and the pair still ends in time.
+  return { timeoutMs: Math.min(Math.floor(left / 2), 15_000), maxAttempts: 2 };
+}
+
+/** `work`, or a failure once `until` passes without its answer. */
+async function beforeDeadline<T>(
+  work: Promise<T>,
+  until: number,
+  what: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Runtime create ran out of time ${what}`)),
+      Math.max(0, until - Date.now()),
+    );
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Drop the delete deadline a sandbox was created with, as the last step of
+ * a create that finished. No clear starts once `until` passes: cut off
+ * after it, the sandbox would be untracked and kept, so the create fails
+ * and deletes it instead.
+ */
+async function clearDeleteGuard(
+  config: RuntimeConfig,
+  sandboxId: string,
+  until: number,
+): Promise<void> {
+  const res = await send(config, "POST", sandboxPath(sandboxId, ":update"), {
+    json: { deleteAfterSeconds: 0 },
+    ...budgetedRequest(until),
+  });
+  await res.body?.cancel();
 }
 
 /** Get a sandbox; `null` when it does not exist. */
@@ -190,11 +355,15 @@ async function waitWhile(
   sandboxId: string,
   transient: string,
   wanted: string,
+  until?: number,
 ): Promise<void> {
-  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
+  const started = Date.now();
+  const deadline = until ?? started + SETTLE_TIMEOUT_MS;
   for (;;) {
+    // Hold each poll no longer than the time left.
+    const leftS = Math.floor((deadline - Date.now()) / 1000);
     const sandbox = await getRuntimeSandbox(config, sandboxId, {
-      wait: String(LONG_POLL_S),
+      wait: String(Math.max(1, Math.min(LONG_POLL_S, leftS))),
       ifState: transient,
     });
     if (!sandbox) throw new Error(`Runtime sandbox ${sandboxId} is gone`);
@@ -207,7 +376,7 @@ async function waitWhile(
     if (Date.now() >= deadline) {
       throw new Error(
         `Runtime sandbox ${sandboxId} was still ${transient} after ` +
-          `${SETTLE_TIMEOUT_MS / 1000}s`,
+          `${Math.round((deadline - started) / 1000)}s`,
       );
     }
   }
@@ -217,9 +386,10 @@ async function waitWhile(
 export async function deleteRuntimeSandbox(
   config: RuntimeConfig,
   sandboxId: string,
+  request?: Pick<SendOptions, "timeoutMs" | "maxAttempts">,
 ): Promise<void> {
   try {
-    const res = await send(config, "DELETE", sandboxPath(sandboxId));
+    const res = await send(config, "DELETE", sandboxPath(sandboxId), request);
     await res.body?.cancel();
   } catch (error) {
     if (isNotFound(error)) return;
@@ -308,6 +478,7 @@ const MAX_LIST_PAGES = 1000;
 async function listManaged(
   config: RuntimeConfig,
   extraLabel?: string,
+  request?: Pick<SendOptions, "timeoutMs" | "maxAttempts">,
 ): Promise<RuntimeSandbox[]> {
   const all: RuntimeSandbox[] = [];
   let cursor: string | undefined;
@@ -321,6 +492,7 @@ async function listManaged(
       sandboxListSchema,
       "GET",
       `/sandboxes?${query.toString()}`,
+      request,
     );
     all.push(...res.items);
     if (!res.next) return all;

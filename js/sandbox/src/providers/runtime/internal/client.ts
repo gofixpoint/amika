@@ -86,6 +86,13 @@ export interface SendOptions {
   accept?: string;
   /** Request timeout. `null`: none. Default {@link REQUEST_TIMEOUT_MS}. */
   timeoutMs?: number | null;
+  /** Tries in all, the first included. Default {@link MAX_ATTEMPTS}. */
+  maxAttempts?: number;
+  /**
+   * The `Idempotency-Key` to send, for a caller that resends one request
+   * across calls. Default: a new key for this call, kept for its retries.
+   */
+  idempotencyKey?: string;
 }
 
 /** Refuse a key this client cannot use, before any request. */
@@ -177,7 +184,9 @@ export async function send(
     "Runtime-Version": RUNTIME_API_VERSION,
     Accept: opts.accept ?? "application/json",
   };
-  if (method !== "GET") headers["Idempotency-Key"] = randomUUID();
+  if (method !== "GET") {
+    headers["Idempotency-Key"] = opts.idempotencyKey ?? randomUUID();
+  }
   let body: RequestInit["body"];
   if (opts.json !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -188,6 +197,7 @@ export async function send(
   }
   const timeoutMs =
     opts.timeoutMs === undefined ? REQUEST_TIMEOUT_MS : opts.timeoutMs;
+  const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
 
   for (let attempt = 1; ; attempt++) {
     let res: Response;
@@ -199,13 +209,13 @@ export async function send(
         signal: timeoutMs === null ? undefined : AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
-      if (attempt >= MAX_ATTEMPTS) throw error;
+      if (attempt >= maxAttempts) throw error;
       await sleep(retryDelayMs(null, attempt));
       continue;
     }
     if (res.ok) return res;
     const error = await toApiError(res);
-    if (!error.retryable || attempt >= MAX_ATTEMPTS) throw error;
+    if (!error.retryable || attempt >= maxAttempts) throw error;
     await sleep(retryDelayMs(error, attempt));
   }
 }

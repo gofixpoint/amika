@@ -4,16 +4,24 @@
  *
  * - **Commands** go to `POST /sandboxes/{id}:exec` as argv
  *   (`["bash", "-c", script]`) with `stream: true`, so output arrives as
- *   NDJSON events: `stdout` / `stderr` with `data`, then one `exit`. When
- *   Runtime cuts the stream it sends `continue`, and we read the rest from
- *   the process's output. A command runs as Runtime's `runtime` user, at
- *   most {@link RUNTIME_EXEC_TIMEOUT_S} seconds.
+ *   NDJSON events: `start` with the process, `stdout` / `stderr` with
+ *   `data` and its `offset`, then one `exit`. When Runtime cuts the stream
+ *   it sends `continue` (or an `error` with a cursor), and we read the rest
+ *   from the process's output. A stream that breaks without either is
+ *   followed the same way, from the end of the last output read. A command
+ *   runs as Runtime's `runtime` user, at most
+ *   {@link RUNTIME_EXEC_TIMEOUT_S} seconds.
+ * - **Dropped output.** Runtime keeps a bounded buffer of output not yet
+ *   read, and drops the oldest when a reader falls behind. A streamed
+ *   command gets a notice on stderr; a buffered one fails, since its
+ *   output would be incomplete.
  * - **Staging** is `PUT /sandboxes/{id}/files`, raw bytes of any size, as
  *   `runtime`. It makes missing directories. Runtime keeps only the latest
  *   1 MiB of a command's output, so reads go through a staged copy too,
  *   read back as raw bytes with `GET /sandboxes/{id}/files`.
  */
 import { z } from "zod";
+import { shellQuote } from "../../../util/shell";
 import type { SandboxExecResult, StreamCommandHandlers } from "../../provider";
 import { readNdjson } from "../../shared/ndjson";
 import type { VendorShell } from "../../shared/rig-user";
@@ -34,13 +42,21 @@ export const RUNTIME_STAGING_DIR = "/workspace/.amika-staging";
 const eventSchema = z.object({
   type: z.string(),
   data: z.string().optional(),
+  offset: z.number().optional(),
+  droppedBytes: z.number().optional(),
+  resumeAt: z.number().optional(),
   processId: z.string().optional(),
   cursor: z.number().optional(),
   exitCode: z.number().nullish(),
   state: z.string().optional(),
   timedOut: z.boolean().optional(),
   error: z
-    .object({ code: z.string().optional(), message: z.string().optional() })
+    .object({
+      code: z.string().optional(),
+      message: z.string().optional(),
+      processId: z.string().optional(),
+      cursor: z.number().optional(),
+    })
     .optional(),
 });
 
@@ -72,6 +88,26 @@ export function runtimeShell(
   };
 }
 
+/**
+ * Remove the staging folder, so files staged on the way into the rig (env
+ * files among them) are not kept in a snapshot.
+ */
+export async function removeRuntimeStagedFiles(
+  config: RuntimeConfig,
+  sandboxId: string,
+): Promise<void> {
+  const result = await runRuntimeScript(
+    config,
+    sandboxId,
+    `rm -rf -- ${shellQuote(RUNTIME_STAGING_DIR)}`,
+  );
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `Could not clear Runtime's staging folder in ${sandboxId}: ${result.stderr.trim() || result.stdout.trim()}`,
+    );
+  }
+}
+
 /** Run `script` with bash; with `handlers`, output goes to them, not the result. */
 export async function runRuntimeScript(
   config: RuntimeConfig,
@@ -98,12 +134,15 @@ export async function runRuntimeScript(
 interface OutputSink {
   stdout(chunk: string): void;
   stderr(chunk: string): void;
+  /** Runtime dropped `bytes` of output before it was read. */
+  dropped(bytes: number): void;
   result(exitCode: number): SandboxExecResult;
 }
 
 function outputSink(handlers?: StreamCommandHandlers): OutputSink {
   let stdout = "";
   let stderr = "";
+  let dropped = 0;
   return {
     stdout: (chunk) => {
       if (handlers) handlers.onStdout(chunk);
@@ -113,7 +152,21 @@ function outputSink(handlers?: StreamCommandHandlers): OutputSink {
       if (handlers) handlers.onStderr?.(chunk);
       else stderr += chunk;
     },
-    result: (exitCode) => ({ exitCode, stdout, stderr }),
+    dropped: (bytes) => {
+      dropped += bytes;
+      handlers?.onStderr?.(
+        `\n[Runtime dropped ${bytes} bytes of this command's output]\n`,
+      );
+    },
+    result: (exitCode) => {
+      if (!handlers && dropped > 0) {
+        throw new Error(
+          `Runtime dropped ${dropped} bytes of the command's output ` +
+            `(it exited ${exitCode})`,
+        );
+      }
+      return { exitCode, stdout, stderr };
+    },
   };
 }
 
@@ -121,42 +174,84 @@ type StreamEnd =
   | { kind: "exit"; exitCode: number }
   | { kind: "continue"; processId: string; cursor: number };
 
-/** Fold exec events into the sink, until `exit` or `continue`. Exported for tests. */
+/**
+ * Fold exec events into the sink, until `exit` or `continue`. A stream
+ * that breaks after `start` (no event, or a cut line) is handed back as a
+ * `continue` from the end of the last output read. Exported for tests.
+ */
 export async function foldEvents(
   lines: AsyncIterable<string>,
-  sink: Pick<OutputSink, "stdout" | "stderr">,
+  sink: Pick<OutputSink, "stdout" | "stderr" | "dropped">,
 ): Promise<StreamEnd> {
-  for await (const line of lines) {
-    const event = eventSchema.parse(JSON.parse(line));
-    switch (event.type) {
-      case "stdout":
-        sink.stdout(event.data ?? "");
-        break;
-      case "stderr":
-        sink.stderr(event.data ?? "");
-        break;
-      case "exit":
-        return { kind: "exit", exitCode: exitCodeOf(event) };
-      case "continue":
-        if (!event.processId || event.cursor === undefined) {
-          throw new Error("Runtime exec stream cut with no process to follow");
+  let processId: string | undefined;
+  /** Where the output read so far ends, in bytes. */
+  let cursor = 0;
+  const follow = (): StreamEnd | null =>
+    processId === undefined ? null : { kind: "continue", processId, cursor };
+  try {
+    for await (const line of lines) {
+      const event = eventSchema.parse(JSON.parse(line));
+      switch (event.type) {
+        case "start":
+          processId = event.processId;
+          break;
+        case "stdout":
+        case "stderr": {
+          const data = event.data ?? "";
+          if (event.type === "stderr") sink.stderr(data);
+          else sink.stdout(data);
+          if (event.offset !== undefined) {
+            cursor = event.offset + Buffer.byteLength(data);
+          }
+          break;
         }
-        return {
-          kind: "continue",
-          processId: event.processId,
-          cursor: event.cursor,
-        };
-      case "error":
-        throw new RuntimeApiError(
-          0,
-          event.error?.code ?? "exec_error",
-          event.error?.message ?? line,
-        );
-      default:
-        // `start`, `truncated`, and events we do not know.
-        break;
+        case "truncated":
+          sink.dropped(event.droppedBytes ?? 0);
+          if (event.resumeAt !== undefined) cursor = event.resumeAt;
+          break;
+        case "exit":
+          return { kind: "exit", exitCode: exitCodeOf(event) };
+        case "continue":
+          if (!event.processId || event.cursor === undefined) {
+            throw new Error(
+              "Runtime exec stream cut with no process to follow",
+            );
+          }
+          return {
+            kind: "continue",
+            processId: event.processId,
+            cursor: event.cursor,
+          };
+        case "error": {
+          // A failed read of the events, with where to follow on from.
+          const from = event.error;
+          if (from?.processId && from.cursor !== undefined) {
+            return {
+              kind: "continue",
+              processId: from.processId,
+              cursor: from.cursor,
+            };
+          }
+          throw new RuntimeApiError(
+            0,
+            from?.code ?? "exec_error",
+            from?.message ?? line,
+          );
+        }
+        default:
+          // Events we do not know.
+          break;
+      }
     }
+  } catch (error) {
+    if (error instanceof RuntimeApiError) throw error;
+    // The stream broke: follow the process if we know it.
+    const end = follow();
+    if (end) return end;
+    throw error;
   }
+  const end = follow();
+  if (end) return end;
   throw new Error("Runtime exec stream ended without an exit event");
 }
 
@@ -180,6 +275,8 @@ const outputSchema = z.object({
     z.object({ stream: z.string(), text: z.string().optional() }),
   ),
   nextCursor: z.number(),
+  truncated: z.boolean().optional(),
+  droppedBytes: z.number().optional(),
   process: z
     .object({
       state: z.string(),
@@ -208,6 +305,7 @@ async function followOutput(
       ),
       { query: { cursor: String(cursor), waitSeconds: "8" } },
     );
+    if (out.truncated) sink.dropped(out.droppedBytes ?? 0);
     for (const chunk of out.chunks) {
       if (chunk.stream === "stderr") sink.stderr(chunk.text ?? "");
       else sink.stdout(chunk.text ?? "");
