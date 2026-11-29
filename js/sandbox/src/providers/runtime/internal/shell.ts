@@ -157,6 +157,9 @@ function outputSink(handlers?: StreamCommandHandlers): OutputSink {
     write: (stream, bytes) =>
       emit(stream, decoders[stream].decode(bytes, { stream: true })),
     dropped: (bytes) => {
+      // Bytes after the gap do not continue a character split before it.
+      emit("stdout", decoders.stdout.decode());
+      emit("stderr", decoders.stderr.decode());
       dropped += bytes;
       handlers?.onStderr?.(
         `\n[Runtime dropped ${bytes} bytes of this command's output]\n`,

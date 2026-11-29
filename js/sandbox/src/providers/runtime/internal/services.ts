@@ -252,7 +252,9 @@ async function claimPorts(
       // (its spec says 412; accept either).
       const stale =
         error instanceof RuntimeApiError &&
-        (error.status === 412 || error.reason === "precondition_failed");
+        (error.status === 412 ||
+          error.reason === "precondition_failed" ||
+          error.reason === "version_conflict");
       if (!stale || attempt >= MAX_LABEL_WRITES) throw error;
     }
   }
