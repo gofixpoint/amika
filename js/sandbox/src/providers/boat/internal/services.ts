@@ -13,8 +13,9 @@
  * would mint a new token.
  *
  * boat's API cannot list or unhost a port, so route reconcile runs the
- * in-sandbox `host list` and `host hide <port>`, as boat's login user (as
- * root, `host` is the DNS tool), to take down a port Amika hosted that no
+ * in-sandbox `host list` and `host hide <port>`, as boat's login user and
+ * by the CLI's path ({@link hostCommand}: elsewhere `host` is the DNS
+ * tool), to take down a port Amika hosted that no
  * service wants any more: its URL then answers 404, and `host list` keeps
  * the row with no URL. Hosting the port again gives it a working URL with
  * a new token, so a revoked link stays dead. Ports hosted outside Amika
@@ -109,7 +110,7 @@ export async function syncBoatRoutes(
     seen.add(service.containerPort);
     await hostPort(config, sandboxId, service);
   }
-  const listed = await runBoatScript(config, sandboxId, "host list");
+  const listed = await runBoatScript(config, sandboxId, hostCommand("list"));
   if (listed.exitCode !== 0) {
     throw new Error(
       `boat could not list the hosted ports of ${sandboxId}: ${listed.stderr.trim() || listed.stdout.trim()}`,
@@ -122,13 +123,23 @@ export async function syncBoatRoutes(
   const hidden = await runBoatScript(
     config,
     sandboxId,
-    unwanted.map((port) => `host hide ${port}`).join(" && "),
+    unwanted.map((port) => hostCommand(`hide ${port}`)).join(" && "),
   );
   if (hidden.exitCode !== 0) {
     throw new Error(
       `boat could not take down ports ${unwanted.join(", ")} of ${sandboxId}: ${hidden.stderr.trim() || hidden.stdout.trim()}`,
     );
   }
+}
+
+/**
+ * A run of boat's in-sandbox `host` CLI. It is called by its path in the
+ * login user's home, with that home as `HOME`: an Amika rig's provisioning
+ * writes its own `PATH` and `HOME` to `/etc/environment`, where `host` is
+ * the DNS tool. Exported for tests.
+ */
+export function hostCommand(args: string): string {
+  return `h="$(getent passwd "$(id -un)" | cut -d: -f6)" && HOME="$h" "$h/.ascii/host" ${args}`;
 }
 
 /**

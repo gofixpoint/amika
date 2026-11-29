@@ -573,7 +573,7 @@ describe("services", () => {
         const command = (JSON.parse(String(init.body)) as { command: string })
           .command;
         commands.push(command);
-        if (command.includes("host list")) {
+        if (command.includes('.ascii/host" list')) {
           return stream(
             {
               type: "stdout",
@@ -596,7 +596,8 @@ describe("services", () => {
     ]);
     // 4000 was revoked; 8090 is boat's own and left alone.
     expect(commands).toHaveLength(2);
-    expect(commands[1]).toContain("host hide 4000");
+    expect(commands[0]).toContain('"$h/.ascii/host" list');
+    expect(commands[1]).toContain('"$h/.ascii/host" hide 4000');
     expect(commands[1]).not.toContain("8090");
   });
   it("hosts a service that authenticates itself public, others protected", async () => {
