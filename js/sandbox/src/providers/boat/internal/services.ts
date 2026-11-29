@@ -8,9 +8,9 @@
  * refresh does not end open sessions.
  *
  * boat's API cannot list or unhost a port, so route reconcile runs the
- * in-sandbox `host list` and `host hide <port>` to take down a port no
- * service wants any more. A hidden port keeps its token, so hosting it
- * again later brings back the same URL.
+ * in-sandbox `host list` and `host hide <port>`, as boat's login user (as
+ * root, `host` is the DNS tool), to take down a port no service wants any
+ * more: its URL then answers 404.
  */
 import { z } from "zod";
 import type { RefreshUrlsResult, SandboxService } from "../../provider";
@@ -123,12 +123,14 @@ export async function syncBoatRoutes(
 }
 
 /**
- * The ports `host list` prints, read from each line's leading port number
- * or its `-<port>.on.boat.dev` URL. Exported for tests.
+ * The ports `host list` prints as hosted, read from each line's leading
+ * port number or its `-<port>.on.boat.dev` URL. A hidden port stays listed
+ * as `(down)` with no URL, and is left out. Exported for tests.
  */
 export function hostedPorts(listing: string): number[] {
   const ports = new Set<number>();
   for (const line of listing.split("\n")) {
+    if (line.includes("(down)")) continue;
     const match =
       /-(\d{1,5})\.on\.boat\.dev/.exec(line) ?? /^\s*(\d{1,5})\b/.exec(line);
     const port = match ? Number(match[1]) : NaN;

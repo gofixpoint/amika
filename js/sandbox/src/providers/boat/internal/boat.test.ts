@@ -378,9 +378,11 @@ describe("services", () => {
     expect(
       hostedPorts(
         [
-          "3000  https://bx-abc-3000.on.boat.dev  (gated)",
+          "port  url                                          title",
+          "3000  https://bx-abc-3000.on.boat.dev?_token=t&_generation=1 (gated) amika:web",
           "  60999 https://bx-abc-60999.on.boat.dev",
-          "nothing here",
+          // As boat lists a port after `host hide`.
+          "4000  (pending) (gated) (down)                     amika:x",
         ].join("\n"),
       ),
     ).toEqual([3000, 60999]);
