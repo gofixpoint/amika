@@ -93,7 +93,7 @@ export async function runOrbleScript(
 }
 
 /** Write `content` to `path` as `agent`, in parts when it is large. */
-async function stageOrbleFile(
+export async function stageOrbleFile(
   config: OrbleConfig,
   boxName: string,
   path: string,

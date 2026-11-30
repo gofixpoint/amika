@@ -11,6 +11,8 @@
  *   suspends an idle box, keeping its memory, and any command wakes it.
  * - One command runs at most 10 minutes, and keeps the last 64 KiB of each
  *   stream (Orble limits).
+ * - Each service port is an Orble shared port: by token, or public for
+ *   amikad, which checks its own (`./internal/services`).
  */
 import type { OrbleConfig } from "./config";
 import { orbleCapabilities } from "./capabilities";
@@ -24,12 +26,16 @@ import {
   startOrbleSandbox,
   stopOrbleSandbox,
 } from "./internal/operations";
+import { refreshOrbleUrls, syncOrbleRoutes } from "./internal/services";
 import { orbleShell } from "./internal/shell";
 
 export { openOrbleAdapter } from "./internal/adapter";
 
-/** Signed URLs do not apply (no services); the contract needs a value. */
-const ORBLE_URL_TTL_S = 3600;
+/**
+ * Orble's port tokens do not expire; a refresh a day re-checks the shared
+ * ports.
+ */
+const ORBLE_URL_TTL_S = 24 * 60 * 60;
 
 export default defineProvider(orbleCapabilities, (config: OrbleConfig) => {
   const ops = (id: string) => rigUserOps(orbleShell(config, id));
@@ -55,6 +61,11 @@ export default defineProvider(orbleCapabilities, (config: OrbleConfig) => {
     files: {
       read: (id, path, opts) => ops(id).readFile(path, opts),
       write: (id, path, content) => ops(id).writeFile(path, content),
+    },
+
+    services: {
+      refreshUrls: (id, services) => refreshOrbleUrls(config, id, services),
+      syncRoutes: (id, desired) => syncOrbleRoutes(config, id, desired),
     },
   };
 });

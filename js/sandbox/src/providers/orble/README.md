@@ -57,11 +57,27 @@ or the name of a snapshot in the account.
   it. Create turns Orble's refusal into `OrbleSshKeyRequiredError`, which
   says so, and `listOrbleSshKeys` (from `@amika/sandbox/orble-ssh-keys`)
   lets a control plane check at connect.
+- **Services.** Each service port is an Orble shared port at its own HTTPS
+  address. A port is shared by token: its URL carries the token as
+  `?orble_preview_token=`, and Orble answers 404 without it. A port whose
+  services all authenticate every request themselves (`authenticatesItself`:
+  amikad, behind its connect token) is shared public, so its URL has no
+  token and SSH's WebSocket reaches it. The box's
+  `/home/agent/.amika-shared-ports` records the ports Amika shares, and
+  route sync stops sharing only those. A port the account's members shared
+  themselves is never changed or unshared, even when a service wants it.
+  The rig user has sudo and can edit the record, so the record is signed
+  with a key made from the Orble API key, and a token port's entry holds a
+  hash of its token, which Orble must still list before Amika unshares it.
+  An edited or replayed record therefore makes Amika unshare less, never a
+  member's port. A public route holds no such token, so Amika never
+  unshares a public port; only amikad's is, and amikad checks its own.
+  Orble shares public and token ports only for an account that has added
+  credit (`orble topup`), and at most 20 per account, so an account holds
+  about 10 rigs that serve amikad and Pi Web, or 20 with amikad alone.
 - **Not supported:**
   - Snapshots: an Orble snapshot always keeps memory and running programs,
     which a scrub before capture cannot clean.
-  - Service URLs: a private port answers only a browser signed in to the
-    Orble account, and a public port answers anyone.
   - Listing: boxes take no labels, so the listing could not tell Amika's
     boxes from the account's others.
   - Minted SSH access, auto-delete, and account sizes.
