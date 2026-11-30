@@ -24,6 +24,7 @@ import { boxdCapabilities } from "./boxd/capabilities";
 import { orbleCapabilities } from "./orble/capabilities";
 import { runtimeCapabilities } from "./runtime/capabilities";
 import { boatCapabilities } from "./boat/capabilities";
+import { gcpCapabilities } from "./gcp/capabilities";
 import { simulateCapabilities } from "./simulate/capabilities";
 
 // Colocated pure constants (see each provider's `capabilities.ts`), aggregated
@@ -45,6 +46,7 @@ export const SANDBOX_PROVIDER_CAPABILITIES: Record<
   orble: orbleCapabilities,
   runtime: runtimeCapabilities,
   boat: boatCapabilities,
+  gcp: gcpCapabilities,
   simulate: simulateCapabilities,
 };
 
@@ -94,6 +96,10 @@ export const SANDBOX_PROVIDER_DISPLAY: Record<
   boat: {
     label: "Boat",
     badgeClassName: "bg-sky-700 text-white",
+  },
+  gcp: {
+    label: "GCP",
+    badgeClassName: "bg-blue-600 text-white",
   },
   simulate: {
     label: "Simulated",

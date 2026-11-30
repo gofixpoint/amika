@@ -30,6 +30,14 @@ const DEPS: SandboxProviderDeps = {
   orble: { apiKey: "k" },
   runtime: { apiKey: "k" },
   boat: { apiKey: "k" },
+  gcp: {
+    apiKey: JSON.stringify({
+      type: "service_account",
+      project_id: "p",
+      private_key: "k",
+      client_email: "e",
+    }),
+  },
   smol: {},
   lume: { storageDir: "/vms", stateDir: "/state" },
   amikaHostd: { secretKey: "s" },
@@ -66,6 +74,7 @@ describe("createSandboxProvider construction", () => {
     orble: "orble",
     boat: "boat",
     runtime: "runtime",
+    gcp: "gcp",
     smol: "smol",
     lume: "lume",
     "amika-hostd": "amikaHostd",

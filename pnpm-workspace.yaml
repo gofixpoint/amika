@@ -14,6 +14,10 @@ packages:
 allowBuilds:
   esbuild: true
   protobufjs: false
+  # ssh2 (the GCP provider's SSH client) and its optional cpu-features only
+  # build native speedups; ssh2 falls back to pure JavaScript without them.
+  cpu-features: false
+  ssh2: false
 
 # amika-hostd embeds the newest smolmachines (smolvm's engine) release, which
 # is younger than pnpm's release-age gate. Drop these once it is a week old.
