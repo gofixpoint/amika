@@ -14,8 +14,12 @@
  *   one port.
  * - **Nothing to serve.** A machine keeps its default route for good, so
  *   with no service to serve, create, refresh, and sync pin it to
- *   {@link CLOSED_PORT} instead, where nothing listens. A rig made before
- *   this, or without amikad, is pinned on its next refresh.
+ *   {@link CLOSED_PORT} instead, where nothing listens, and turn bot
+ *   protection back on. A rig made before this, or without amikad, is
+ *   pinned on its next refresh.
+ * - **Refresh sets the route.** Unlike on boat or Runtime, a refresh here
+ *   also points the route, so it must be given the sandbox's full service
+ *   set, as every caller does: a refresh without amikad closes the route.
  * - **Bot protection** is turned off while amikad is served. Its browser
  *   check would stop the CLI's SSH WebSocket and the server's status check,
  *   neither of which is a browser. The cost: any request to the URL, a
@@ -110,10 +114,15 @@ async function pinDefaultRoute(
   return (await boxd.machines.get(machineId)).access.url;
 }
 
-/** Pin the default route where nothing listens, out of `auto` mode. */
+/**
+ * Pin the default route where nothing listens, out of `auto` mode. Bot
+ * protection goes back on, so a scanner cannot wake the machine for it.
+ */
 async function closeDefaultRoute(
   config: BoxdConfig,
   machineId: string,
 ): Promise<void> {
-  await boxdClient(config).machines.proxies.setPort(machineId, CLOSED_PORT);
+  const boxd = boxdClient(config);
+  await boxd.machines.proxies.setPort(machineId, CLOSED_PORT);
+  await boxd.machines.setBotProtection(machineId, "on");
 }

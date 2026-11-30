@@ -287,7 +287,10 @@ describe("services", () => {
       ["vm-1", 1],
       ["vm-1", 1],
     ]);
-    expect(machines.setBotProtection).not.toHaveBeenCalled();
+    expect(machines.setBotProtection.mock.calls).toEqual([
+      ["vm-1", "on"],
+      ["vm-1", "on"],
+    ]);
   });
 });
 

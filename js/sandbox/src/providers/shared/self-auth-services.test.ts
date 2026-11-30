@@ -36,6 +36,20 @@ describe("selfAuthOnlyServices", () => {
     expect(refreshed).toEqual([{ ...WEB, url: "" }, SERVED]);
   });
 
+  it("serves no port another kind of service also claims", async () => {
+    const shared = { ...WEB, containerPort: AMIKAD.containerPort };
+    provider.refreshUrls.mockClear();
+    const { services: refreshed } = await services.refreshUrls("sb-1", [
+      AMIKAD,
+      shared,
+    ]);
+    expect(provider.refreshUrls).toHaveBeenCalledWith("sb-1", []);
+    expect(refreshed).toEqual([
+      { ...AMIKAD, url: "" },
+      { ...shared, url: "" },
+    ]);
+  });
+
   it("syncs routes for the self-authenticating services only", async () => {
     await services.syncRoutes("sb-1", [WEB, AMIKAD]);
     expect(provider.syncRoutes).toHaveBeenCalledWith("sb-1", [AMIKAD]);

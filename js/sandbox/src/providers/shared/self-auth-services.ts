@@ -9,6 +9,10 @@
  * the rest back as given, unserved (no URL). A consumer keeps its full
  * service set, which provisioning reads ports from, and gets no public URL
  * for anything but amikad.
+ *
+ * Served is decided per port, as boat and Runtime decide a port's
+ * visibility: a self-authenticating service whose port another service
+ * also claims is not served, since publishing the port would publish both.
  */
 import type { SandboxService } from "../../types";
 import type {
@@ -26,7 +30,7 @@ export function selfAuthOnlyCreate(
     async create(ctx, input) {
       const created = await sandbox.create(ctx, {
         ...input,
-        services: input.services.filter(isServed),
+        services: servedOf(input.services),
       });
       return withUnserved(created, input.services);
     },
@@ -41,17 +45,28 @@ export function selfAuthOnlyServices(
     async refreshUrls(providerSandboxId, all) {
       const refreshed = await services.refreshUrls(
         providerSandboxId,
-        all.filter(isServed),
+        servedOf(all),
       );
       return { services: mergeUnserved(refreshed.services, all) };
     },
     syncRoutes: (providerSandboxId, desired) =>
-      services.syncRoutes(providerSandboxId, desired.filter(isServed)),
+      services.syncRoutes(providerSandboxId, servedOf(desired)),
   };
 }
 
-function isServed(service: SandboxService): boolean {
-  return service.authenticatesItself === true;
+/**
+ * The services of `all` that may be served: self-authenticating, on a port
+ * no other kind of service claims.
+ */
+function servedOf(all: SandboxService[]): SandboxService[] {
+  const gated = new Set(
+    all
+      .filter((s) => s.authenticatesItself !== true)
+      .map((s) => s.containerPort),
+  );
+  return all.filter(
+    (s) => s.authenticatesItself === true && !gated.has(s.containerPort),
+  );
 }
 
 function withUnserved(
@@ -71,8 +86,10 @@ function mergeUnserved(
 ): SandboxService[] {
   const key = (s: SandboxService) => `${s.name}\0${s.containerPort}`;
   const byKey = new Map(served.map((s) => [key(s), s]));
+  const allowed = new Set(servedOf(all).map(key));
   return all.map((service) => {
-    const returned = isServed(service) ? byKey.get(key(service)) : undefined;
+    const k = key(service);
+    const returned = allowed.has(k) ? byKey.get(k) : undefined;
     return returned ?? { ...service, url: "" };
   });
 }
