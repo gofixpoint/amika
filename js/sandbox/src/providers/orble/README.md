@@ -58,11 +58,19 @@ or the name of a snapshot in the account.
   and creates again. A customer can register a key of their own instead
   (`addOrbleSshKey`, from `@amika/sandbox/orble-ssh-keys`), which also gives
   them Orble's direct SSH to every box of the account.
+- **Services.** Each service port is an Orble shared port at its own HTTPS
+  address. A port is shared by token: its URL carries the token as
+  `?orble_preview_token=`, and Orble answers 404 without it. A port whose
+  services all authenticate every request themselves (`authenticatesItself`:
+  amikad, behind its connect token) is shared public, so its URL has no
+  token and SSH's WebSocket reaches it. Route sync stops sharing public and
+  token ports no desired service uses, and leaves private ports alone.
+  Orble shares public and token ports only for an account that has added
+  credit (`orble topup`), and at most 20 per account, so an account holds
+  about 10 rigs that serve amikad and Pi Web, or 20 with amikad alone.
 - **Not supported:**
   - Snapshots: an Orble snapshot always keeps memory and running programs,
     which a scrub before capture cannot clean.
-  - Service URLs: a private port answers only a browser signed in to the
-    Orble account, and a public port answers anyone.
   - Listing: boxes take no labels, so the listing could not tell Amika's
     boxes from the account's others.
   - Minted SSH access, auto-delete, and account sizes.
