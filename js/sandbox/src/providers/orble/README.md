@@ -51,6 +51,13 @@ or the name of a snapshot in the account.
 - **Files.** Orble writes at most 8 MiB at a time, so a larger file goes in
   parts that a command joins. Reads go through a staged copy, read back in
   chunks, because command output is capped.
+- **SSH keys.** Orble creates no box until the account has an SSH key on
+  file ("add an SSH key first"). Amika never uses Orble's SSH, so when
+  create meets that answer it registers a placeholder key,
+  `amika-placeholder`, whose private half is made in memory and dropped,
+  and creates again. A customer can register a key of their own instead
+  (`addOrbleSshKey`, from `@amika/sandbox/orble-ssh-keys`), which also gives
+  them Orble's direct SSH to every box of the account.
 - **Not supported:**
   - Snapshots: an Orble snapshot always keeps memory and running programs,
     which a scrub before capture cannot clean.
