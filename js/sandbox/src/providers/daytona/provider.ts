@@ -46,6 +46,8 @@ import {
   listDaytonaAccountRegions,
   listDaytonaAccountSizes,
 } from "./internal/account";
+import { rigUserOps } from "../shared/rig-user";
+import { daytonaShell } from "./internal/shell";
 
 // Provider-root re-exports of the server-side surface the registry wires up.
 // The implementations live in `internal/`; routing them through `provider.ts`
@@ -58,32 +60,71 @@ export default defineProvider(daytonaCapabilities, (config: DaytonaConfig) => ({
   userHomeDir: DEFAULT_HOME_DIR,
 
   sandbox: {
-    create: (ctx, input) => createDaytonaSandbox(ctx, config, input),
+    create: async (ctx, input) => {
+      const created = await createDaytonaSandbox(ctx, config, input);
+      if (config.bootsStockImage) {
+        await withRigUser(config, created.providerSandboxId).catch(
+          async (error: unknown) => {
+            await deleteDaytonaSandbox(config, created.providerSandboxId).catch(
+              (cleanup: unknown) =>
+                ctx.logger.warn(
+                  { err: cleanup, sandboxId: created.providerSandboxId },
+                  "Could not delete a Daytona sandbox whose rig user failed",
+                ),
+            );
+            throw error;
+          },
+        );
+      }
+      return created;
+    },
     delete: (id) => deleteDaytonaSandbox(config, id),
 
-    start: (id, autoStopInterval) =>
-      startDaytonaSandbox(config, id, autoStopInterval),
+    start: async (id, autoStopInterval) => {
+      await startDaytonaSandbox(config, id, autoStopInterval);
+      if (config.bootsStockImage) await withRigUser(config, id);
+    },
     stop: (id) => stopDaytonaSandbox(config, id),
     getState: (id) => getDaytonaSandboxState(config, id),
     mapState: mapDaytonaSandboxState,
   },
 
-  // Daytona clones via the SDK's native `git.clone` (no shell `git` needed).
-  cloneRepo: (id, input) => cloneDaytonaRepo(config, id, input),
+  // Daytona clones via the SDK's native `git.clone` (no shell `git` needed),
+  // which runs as the login user; on Daytona's own image that is `daytona`,
+  // so provisioning clones over exec, as `amika`, instead.
+  cloneRepo: config.bootsStockImage
+    ? undefined
+    : (id, input) => cloneDaytonaRepo(config, id, input),
 
-  exec: {
-    stdin: true,
-    run: (id, command, opts) =>
-      executeDaytonaCommand(config, id, command, opts),
-    stream: (id, command, handlers) =>
-      streamDaytonaCommandLogs(config, id, command, handlers),
-  },
+  // On Daytona's own image, commands and files run as `amika` through sudo.
+  exec: config.bootsStockImage
+    ? {
+        stdin: true,
+        run: (id, command, opts) => rigUser(config, id).exec(command, opts),
+        stream: (id, command, handlers) =>
+          rigUser(config, id).stream(command, handlers),
+      }
+    : {
+        stdin: true,
+        run: (id, command, opts) =>
+          executeDaytonaCommand(config, id, command, opts),
+        stream: (id, command, handlers) =>
+          streamDaytonaCommandLogs(config, id, command, handlers),
+      },
 
-  files: {
-    read: (id, filePath, opts) => readSandboxFile(config, id, filePath, opts),
-    write: (id, filePath, content) =>
-      writeSandboxFile(config, id, filePath, content),
-  },
+  files: config.bootsStockImage
+    ? {
+        read: (id, filePath, opts) =>
+          rigUser(config, id).readFile(filePath, opts),
+        write: (id, filePath, content) =>
+          rigUser(config, id).writeFile(filePath, content),
+      }
+    : {
+        read: (id, filePath, opts) =>
+          readSandboxFile(config, id, filePath, opts),
+        write: (id, filePath, content) =>
+          writeSandboxFile(config, id, filePath, content),
+      },
 
   ssh: {
     // Narrow the SDK's access record to the minted contract — the raw response
@@ -140,3 +181,13 @@ export default defineProvider(daytonaCapabilities, (config: DaytonaConfig) => ({
       deleteDaytonaDockerRegistry(config, registryId),
   },
 }));
+
+/** Commands and files as the `amika` rig user, on Daytona's own image. */
+function rigUser(config: DaytonaConfig, id: string) {
+  return rigUserOps(daytonaShell(config, id));
+}
+
+/** Make the `amika` rig user, idempotently. */
+function withRigUser(config: DaytonaConfig, id: string): Promise<void> {
+  return rigUser(config, id).ensureRigUser();
+}
