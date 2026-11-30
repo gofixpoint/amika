@@ -19,6 +19,7 @@ export const orbleCapabilities: SandboxProviderCapabilities = {
   lifecycle: true,
   ssh: false,
   services: false,
+  selfAuthServicesOnly: false,
   exec: true,
   listSandboxes: false,
   streaming: false,

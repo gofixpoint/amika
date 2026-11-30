@@ -37,11 +37,23 @@ image) or another image ref boxd accepts.
   machine, so `stop` wakes it first.
 - **Exec.** boxd's `Exec` stream, with stdout and stderr apart. boxd has no
   time limit; the provider stops a command after 30 minutes.
+- **Services.** boxd's HTTPS routes answer anyone, with no token, so the
+  provider serves only a service that authenticates every request itself
+  (`authenticatesItself`: amikad, behind its connect token) and refuses
+  any other (`selfAuthServicesOnly`). It goes on the machine's default
+  route, `https://<machine>.<zone>`, pinned to its port at create and on
+  every refresh. Pinning also stops the route's `auto` mode, which would
+  otherwise follow any common port the machine listens on (80, 3000,
+  8080, ...) and publish it. The route takes one port, and a machine
+  keeps it for good: a sync that wants no service leaves it pinned to
+  amikad. Bot protection is turned off, since its browser check would
+  stop the SSH WebSocket and the server's status check.
 - **Not supported:**
   - Snapshots: a boxd snapshot always keeps memory and running programs,
     which a scrub before capture cannot clean.
-  - Service URLs: boxd's HTTPS URLs answer anyone, with no token.
-  - Minted SSH access: an API key cannot link an SSH key.
+  - Service URLs for anything but a self-authenticating service.
+  - Minted SSH access: an API key cannot link an SSH key. Amika's SSH
+    goes through amikad on the default route.
   - Auto-delete.
 
 ## Running the contract suite

@@ -19,6 +19,7 @@ import { smolCapabilities } from "../smol/capabilities";
 export const amikaHostdCapabilities: SandboxProviderCapabilities = {
   ...smolCapabilities,
   services: true,
+  selfAuthServicesOnly: false,
   snapshots: true,
   fullSnapshotCapture: false,
   scrubCapture: true,

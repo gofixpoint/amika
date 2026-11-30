@@ -5,6 +5,7 @@ export const lumeCapabilities: SandboxProviderCapabilities = {
   lifecycle: true,
   ssh: false,
   services: false,
+  selfAuthServicesOnly: false,
   exec: true,
   listSandboxes: true,
   streaming: false,

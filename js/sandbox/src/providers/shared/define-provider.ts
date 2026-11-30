@@ -65,6 +65,7 @@ import {
   makeSnapshotNamespace,
   type ResourceBackend,
 } from "./resources";
+import { selfAuthOnlyCreate, selfAuthOnlyServices } from "./self-auth-services";
 
 /**
  * `exec` as authored: `run` plus an optional `stream`. The `streaming` flag on
@@ -223,6 +224,9 @@ function assertCapabilitiesMatch(
     // Behavioral facts with no namespace to derive from — the author owns them.
     snapshotIdsAreOpaque: capabilities.snapshotIdsAreOpaque,
     supportsAutoDelete: capabilities.supportsAutoDelete,
+    // Only routed services can be limited to self-authenticating ones.
+    selfAuthServicesOnly:
+      def.services != null && capabilities.selfAuthServicesOnly,
   };
 
   for (const flag of Object.keys(derived) as Array<
@@ -259,9 +263,13 @@ function buildProvider(
   const persistServiceRestartContext = def.persistServiceRestartContext ?? null;
   // `mapState` has a safe default, so a lifecycle provider may omit it; fill it
   // in when the provider backs run-state control (i.e. authored `start`).
-  const sandbox: SandboxCapability = def.sandbox.start
+  const authored: SandboxCapability = def.sandbox.start
     ? { ...def.sandbox, mapState: def.sandbox.mapState ?? (() => "unknown") }
     : def.sandbox;
+  // A provider whose URLs answer anyone is handed only the services that
+  // authenticate themselves (`./self-auth-services`).
+  const selfAuthOnly = capabilities.selfAuthServicesOnly;
+  const sandbox = selfAuthOnly ? selfAuthOnlyCreate(authored) : authored;
   // `streaming` is derived from `stream`'s presence, never authored.
   const exec: ExecCapability | null = def.exec
     ? {
@@ -273,7 +281,10 @@ function buildProvider(
     : null;
   const files = def.files ?? null;
   const ssh = def.ssh ?? null;
-  const services = def.services ?? null;
+  const services =
+    def.services && selfAuthOnly
+      ? selfAuthOnlyServices(def.services)
+      : (def.services ?? null);
   const listing = def.listing ?? null;
   // Snapshot defaults (see {@link SnapshotDefinition}): unsupported image
   // snapshots, `find` falling back to `get`, and a no-op provider-secret

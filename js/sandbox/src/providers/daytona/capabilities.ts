@@ -14,6 +14,7 @@ export const daytonaCapabilities: SandboxProviderCapabilities = {
   lifecycle: true,
   ssh: true,
   services: true,
+  selfAuthServicesOnly: false,
   exec: true,
   listSandboxes: true,
   streaming: true,

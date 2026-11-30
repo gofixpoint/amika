@@ -5,6 +5,7 @@ export const e2bCapabilities: SandboxProviderCapabilities = {
   lifecycle: true,
   ssh: false,
   services: true,
+  selfAuthServicesOnly: false,
   exec: true,
   listSandboxes: true,
   streaming: true,

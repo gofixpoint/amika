@@ -7,6 +7,8 @@
  * - boxd logs in as `boxd`. Commands and files run as the `amika` rig user,
  *   home `/home/amika`, through `sudo` (`../shared/rig-user.ts`).
  * - `stop` powers the machine off; its disk stays.
+ * - Only amikad gets a URL, on the machine's default route: boxd's URLs
+ *   answer anyone, and amikad checks its own token (`./internal/services`).
  */
 import type { BoxdConfig } from "./config";
 import { boxdCapabilities } from "./capabilities";
@@ -22,11 +24,15 @@ import {
   startBoxdSandbox,
   stopBoxdSandbox,
 } from "./internal/operations";
+import { refreshBoxdUrls, syncBoxdRoutes } from "./internal/services";
 import { boxdShell } from "./internal/shell";
 
 export { openBoxdAdapter } from "./internal/adapter";
 
-/** Signed URLs do not apply (no services); the contract needs a value. */
+/**
+ * boxd's URLs carry no token and do not expire; a refresh an hour on
+ * re-pins the default route to amikad.
+ */
 const BOXD_URL_TTL_S = 3600;
 
 export default defineProvider(boxdCapabilities, (config: BoxdConfig) => {
@@ -54,6 +60,11 @@ export default defineProvider(boxdCapabilities, (config: BoxdConfig) => {
     files: {
       read: (id, path, opts) => ops(id).readFile(path, opts),
       write: (id, path, content) => ops(id).writeFile(path, content),
+    },
+
+    services: {
+      refreshUrls: (id, services) => refreshBoxdUrls(config, id, services),
+      syncRoutes: (id, desired) => syncBoxdRoutes(config, id, desired),
     },
 
     listing: { list: () => listBoxdSandboxes(config) },

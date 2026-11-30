@@ -29,6 +29,7 @@ import { rigUserOps } from "../../shared/rig-user";
 import type { BoxdConfig } from "../config";
 import { boxdClient, isNotFound } from "./client";
 import { boxdMachineName } from "./names";
+import { boxdServedPort, syncBoxdRoutes } from "./services";
 import { boxdShell, runBoxdScript } from "./shell";
 
 /** How long `stop` waits for the guest's `sync` before powering off. */
@@ -102,6 +103,8 @@ export async function createBoxdSandbox(
   input: CreateSandboxProviderInput,
 ): Promise<CreatedProviderSandbox> {
   const boxd = boxdClient(config);
+  // Refuse a service boxd would publish to anyone before a machine exists.
+  boxdServedPort(input.services);
   const name = boxdMachineName(input.name);
   const autoSuspend = autoSuspendSeconds(input.autoStopInterval);
   ctx.logger.info(
@@ -157,6 +160,11 @@ export async function createBoxdSandbox(
     );
     await withStepContext("boxd create: rig user", () =>
       rigUserOps(boxdShell(config, machine.id)).ensureRigUser(),
+    );
+    // Before anything in the machine listens, so the default route never
+    // follows a user's port.
+    await withStepContext("boxd create: default route", () =>
+      syncBoxdRoutes(config, machine.id, input.services),
     );
   } catch (error) {
     await deleteFailed(machine.id);

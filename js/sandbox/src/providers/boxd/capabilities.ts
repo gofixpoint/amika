@@ -6,16 +6,19 @@
  * commands (streamed), files, labels, and the org's size quota. A boxd
  * snapshot always keeps memory and running programs, where a scrub cannot
  * remove secrets, so snapshots are off. boxd's HTTPS URLs answer anyone,
- * with no token, so there are no service URLs. An API key cannot link an
- * SSH key, so there is no minted SSH access. Machines can be deleted at a
- * fixed time but not after an idle period, so there is no auto-delete.
+ * with no token, so the only service served is one that checks its own
+ * token (amikad, for SSH), on the machine's default route. An API key
+ * cannot link an SSH key, so there is no minted SSH access. Machines can
+ * be deleted at a fixed time but not after an idle period, so there is no
+ * auto-delete.
  */
 import type { SandboxProviderCapabilities } from "../provider";
 
 export const boxdCapabilities: SandboxProviderCapabilities = {
   lifecycle: true,
   ssh: false,
-  services: false,
+  services: true,
+  selfAuthServicesOnly: true,
   exec: true,
   listSandboxes: true,
   streaming: true,
