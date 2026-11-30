@@ -9,7 +9,6 @@ const ALL_OFF: SandboxProviderCapabilities = {
   lifecycle: false,
   ssh: false,
   services: false,
-  selfAuthServicesOnly: false,
   exec: false,
   listSandboxes: false,
   streaming: false,
@@ -153,19 +152,6 @@ describe("defineProvider capability reconciliation", () => {
     expect(() =>
       build(ALL_OFF, { exec: { run: async () => ({}) as never } }),
     ).toThrow(/capability "exec"=false but the definition provides it/);
-  });
-
-  it("allows selfAuthServicesOnly only with the services namespace", () => {
-    const services = { refreshUrls: async () => ({ services: [] }) };
-    expect(() => build({ ...ALL_OFF, selfAuthServicesOnly: true })).toThrow(
-      /capability "selfAuthServicesOnly"=true but the definition omits it/,
-    );
-    expect(
-      build(
-        { ...ALL_OFF, services: true, selfAuthServicesOnly: true },
-        { services: services as never },
-      ).capabilities.selfAuthServicesOnly,
-    ).toBe(true);
   });
 
   it("reconciles accountSizes with the account namespace both ways", async () => {

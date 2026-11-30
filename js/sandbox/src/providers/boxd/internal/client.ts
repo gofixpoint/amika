@@ -28,3 +28,8 @@ export function boxdClient(config: BoxdConfig): Boxd {
 export function isNotFound(error: unknown): boolean {
   return (error as { name?: string })?.name === "NotFoundError";
 }
+
+/** True when `error` is the SDK's already-exists error. */
+export function isConflict(error: unknown): boolean {
+  return (error as { name?: string })?.name === "ConflictError";
+}

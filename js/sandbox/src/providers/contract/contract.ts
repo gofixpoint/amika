@@ -412,26 +412,7 @@ export function describeProviderContract(target: ProviderContractTarget): void {
         hostPort: 0,
         containerPort: SERVICE_PORT,
         protocol: "tcp",
-        // A provider whose URLs answer anyone serves no other kind.
-        ...(caps.selfAuthServicesOnly ? { authenticatesItself: true } : {}),
       };
-
-      it.runIf(caps.selfAuthServicesOnly)(
-        "serves no URL for a service that does not authenticate itself",
-        async () => {
-          const sandbox = await createSandbox({ services: [web] });
-          const open = {
-            ...web,
-            name: "open",
-            containerPort: SERVICE_PORT + 1,
-            authenticatesItself: false,
-          };
-          const { services } = await sandbox.services!.refreshAll([web, open]);
-          expect(services.map((s) => s.name)).toEqual(["web", "open"]);
-          expect(services[0].url).toMatch(/^https:\/\//);
-          expect(services[1].url).toBe("");
-        },
-      );
 
       it("returns the requested services from create", async () => {
         const sandbox = await createSandbox({ services: [web] });

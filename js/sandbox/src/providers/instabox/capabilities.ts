@@ -17,7 +17,6 @@ export const instaboxCapabilities: SandboxProviderCapabilities = {
   lifecycle: true,
   ssh: true,
   services: true,
-  selfAuthServicesOnly: false,
   exec: true,
   listSandboxes: true,
   streaming: true,

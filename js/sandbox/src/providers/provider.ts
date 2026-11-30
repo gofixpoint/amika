@@ -652,14 +652,6 @@ export interface SandboxProviderCapabilities {
   ssh: boolean;
   /** Expose sandbox services through provider-managed routes. */
   services: boolean;
-  /**
-   * The provider's service URLs cannot be gated: anyone with the address
-   * reaches the port. It serves only services that authenticate every
-   * request themselves (`SandboxService.authenticatesItself`: amikad) and
-   * refuses any other, so a consumer offers no other service on it. Only
-   * true when `services` is.
-   */
-  selfAuthServicesOnly: boolean;
   /** Run one-shot commands inside the sandbox. */
   exec: boolean;
   /** Enumerate account-wide sandboxes with sizing (spend metering). */

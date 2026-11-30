@@ -12,10 +12,47 @@ const machines = {
   exec: vi.fn(),
   waitUntilReady: vi.fn(),
   setAutoSuspendTimeout: vi.fn(),
-  setBotProtection: vi.fn(),
   fs: { write: vi.fn() },
-  proxies: { setPort: vi.fn() },
+  proxies: {
+    list: vi.fn(),
+    create: vi.fn(),
+    delete: vi.fn(),
+    setPort: vi.fn(),
+  },
 };
+
+/**
+ * boxd's routes for one machine, in memory: the default route (name null)
+ * and named ones, served at `<name>.<machine>.boxd.sh`.
+ */
+let routes: Array<{ name: string | null; port: number; domain: string }> = [];
+
+function fakeRoutes(machine = "rig-1"): void {
+  routes = [{ name: null, port: 3000, domain: `${machine}.boxd.sh` }];
+  machines.proxies.list.mockImplementation(async () =>
+    routes.map((r) => ({ ...r })),
+  );
+  machines.proxies.create.mockImplementation(
+    async (_id: string, name: string, port: number) => {
+      if (routes.some((r) => r.name === name)) {
+        throw Object.assign(new Error("exists"), { name: "ConflictError" });
+      }
+      routes.push({ name, port, domain: `${name}.${machine}.boxd.sh` });
+      return { name, port };
+    },
+  );
+  machines.proxies.delete.mockImplementation(
+    async (_id: string, name: string) => {
+      routes = routes.filter((r) => r.name !== name);
+    },
+  );
+  machines.proxies.setPort.mockImplementation(
+    async (_id: string, port: number, params?: { name?: string }) => {
+      const route = routes.find((r) => r.name === (params?.name ?? null));
+      if (route) route.port = port;
+    },
+  );
+}
 const orgs = { getMachineDefaults: vi.fn() };
 
 vi.mock("@boxd-sh/sdk", () => ({
@@ -56,6 +93,7 @@ const ctx = { logger, childCtx: () => ctx } as unknown as SandboxCtx;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fakeRoutes();
   machines.exec.mockResolvedValue({ stdout: "", stderr: "", exitCode: 0 });
 });
 
@@ -107,10 +145,11 @@ describe("createBoxdSandbox", () => {
     expect(machines.delete).toHaveBeenCalledWith("vm-lost");
   });
 
-  it("pins the default route to amikad before it returns", async () => {
+  it("routes each service and closes the default route before boot", async () => {
     machines.create.mockResolvedValue({ id: "vm-4", name: "rig-4" });
-    machines.get.mockResolvedValue({
-      access: { url: "https://rig-4.boxd.sh" },
+    let routedBeforeReady: Array<string | null> = [];
+    machines.waitUntilReady.mockImplementationOnce(async () => {
+      routedBeforeReady = routes.map((r) => r.name);
     });
     const created = await createBoxdSandbox(ctx, CONFIG, {
       name: "rig-4",
@@ -118,29 +157,13 @@ describe("createBoxdSandbox", () => {
       services: [AMIKAD],
     });
     expect(created.services).toEqual([AMIKAD]);
-    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-4", 60999);
-    expect(machines.setBotProtection).toHaveBeenCalledWith("vm-4", "off");
-  });
-
-  it("refuses a service anyone could reach before making a machine", async () => {
-    await expect(
-      createBoxdSandbox(ctx, CONFIG, {
-        name: "rig-5",
-        snapshot: "ubuntu:24.04",
-        services: [AMIKAD, WEB],
-      }),
-    ).rejects.toThrow(/does not authenticate/);
-    expect(machines.create).not.toHaveBeenCalled();
-  });
-
-  it("pins the route where nothing listens with no service", async () => {
-    machines.create.mockResolvedValue({ id: "vm-6", name: "rig-6" });
-    await createBoxdSandbox(ctx, CONFIG, {
-      name: "rig-6",
-      snapshot: "ubuntu:24.04",
-      services: [],
-    });
-    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-6", 1);
+    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-4", 1);
+    expect(machines.proxies.create).toHaveBeenCalledWith(
+      "vm-4",
+      "amika-60999",
+      60999,
+    );
+    expect(routedBeforeReady).toEqual([null, "amika-60999"]);
   });
 
   it("deletes the machine when the rig user cannot be made", async () => {
@@ -249,48 +272,48 @@ describe("run state", () => {
 });
 
 describe("services", () => {
-  it("serves a self-authenticating service on the default route", async () => {
-    machines.get.mockResolvedValue({
-      access: { url: "https://rig-1.boxd.sh" },
-    });
-    const { services } = await refreshBoxdUrls(CONFIG, "vm-1", [AMIKAD]);
+  it("serves each port on its own named route", async () => {
+    const { services } = await refreshBoxdUrls(CONFIG, "vm-1", [AMIKAD, WEB]);
     expect(services).toEqual([
-      { ...AMIKAD, url: "https://rig-1.boxd.sh", hostPort: 443 },
+      {
+        ...AMIKAD,
+        url: "https://amika-60999.rig-1.boxd.sh",
+        hostPort: 443,
+      },
+      { ...WEB, url: "https://amika-3000.rig-1.boxd.sh", hostPort: 443 },
     ]);
-    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-1", 60999);
-    expect(machines.setBotProtection).toHaveBeenCalledWith("vm-1", "off");
+    // The default route no longer follows the machine's ports.
+    expect(routes.find((r) => r.name === null)?.port).toBe(1);
   });
 
-  it("refuses a service that does not authenticate itself", async () => {
-    await expect(refreshBoxdUrls(CONFIG, "vm-1", [WEB])).rejects.toThrow(
-      /does not authenticate/,
-    );
-    await expect(syncBoxdRoutes(CONFIG, "vm-1", [WEB])).rejects.toThrow(
-      /does not authenticate/,
-    );
-    expect(machines.proxies.setPort).not.toHaveBeenCalled();
-  });
-
-  it("refuses two ports, since one route serves one", async () => {
-    const other = { ...AMIKAD, name: "other", containerPort: 60900 };
-    await expect(
-      syncBoxdRoutes(CONFIG, "vm-1", [AMIKAD, other]),
-    ).rejects.toThrow(/one port/);
-  });
-
-  it("pins the route where nothing listens when nothing is wanted", async () => {
-    await syncBoxdRoutes(CONFIG, "vm-1", []);
-    expect(await refreshBoxdUrls(CONFIG, "vm-1", [])).toEqual({
-      services: [],
+  it("reuses a route made by a racing call", async () => {
+    routes.push({
+      name: "amika-3000",
+      port: 3000,
+      domain: "amika-3000.rig-1.boxd.sh",
     });
-    expect(machines.proxies.setPort.mock.calls).toEqual([
-      ["vm-1", 1],
-      ["vm-1", 1],
+    machines.proxies.list.mockResolvedValueOnce([
+      { name: null, port: 3000, domain: "rig-1.boxd.sh" },
     ]);
-    expect(machines.setBotProtection.mock.calls).toEqual([
-      ["vm-1", "on"],
-      ["vm-1", "on"],
+    const { services } = await refreshBoxdUrls(CONFIG, "vm-1", [WEB]);
+    expect(services[0]!.url).toBe("https://amika-3000.rig-1.boxd.sh");
+  });
+
+  it("removes only Amika's routes on ports no service wants", async () => {
+    await syncBoxdRoutes(CONFIG, "vm-1", [AMIKAD, WEB]);
+    routes.push({ name: "mine", port: 8080, domain: "mine.rig-1.boxd.sh" });
+    await syncBoxdRoutes(CONFIG, "vm-1", [AMIKAD]);
+    expect(routes.map((r) => r.name).sort()).toEqual([
+      "amika-60999",
+      "mine",
+      null,
     ]);
+  });
+
+  it("refuses a service a route cannot carry", async () => {
+    await expect(
+      refreshBoxdUrls(CONFIG, "vm-1", [{ ...WEB, protocol: "udp" as const }]),
+    ).rejects.toThrow(/HTTP only/);
   });
 });
 
