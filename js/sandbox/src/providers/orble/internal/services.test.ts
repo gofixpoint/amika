@@ -305,6 +305,69 @@ describe("syncOrbleRoutes", () => {
   });
 });
 
+describe("edge cases of ownership", () => {
+  it("never unshares a public port, only forgets it", async () => {
+    const { ports, owned } = fakeOrble(
+      [{ port: 60999, access: "public" }],
+      signed([[60999, "public"]]),
+    );
+    await syncOrbleRoutes(CONFIG, "b", []);
+    expect(ports.get(60999)).toBe("public");
+    expect(owned()).toEqual([]);
+  });
+
+  it("cannot take a member's public port with an old record played back", async () => {
+    const { ports, record } = fakeOrble();
+    await refreshOrbleUrls(CONFIG, "b", [AMIKAD]);
+    const old = record.value;
+    await syncOrbleRoutes(CONFIG, "b", []);
+    // The member opens 60999 publicly; the guest restores the old record.
+    ports.set(60999, "public");
+    record.value = old;
+    await syncOrbleRoutes(CONFIG, "b", []);
+    expect(ports.get(60999)).toBe("public");
+  });
+
+  it("leaves a port a member shares just before Amika's share", async () => {
+    const { ports, tokens, calls, owned } = fakeOrble();
+    const real = vi.mocked(fetch).getMockImplementation()!;
+    let lists = 0;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && String(url).endsWith("/ports") && ++lists === 2) {
+        // Between Amika's first look and its share, a member shares 3000.
+        ports.set(3000, "token");
+        tokens.set(3000, "member");
+      }
+      return real(url, init);
+    });
+    const { services } = await refreshOrbleUrls(CONFIG, "b", [WEB]);
+    expect(services[0]!.url).toContain("orble_preview_token=member");
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    expect(owned()).toEqual([]);
+  });
+
+  it("records an access change whose answer was lost", async () => {
+    const { ports, owned } = fakeOrble(
+      [{ port: 60999, access: "token", token: "tok-60999" }],
+      signed([[60999, tokenEntry("tok-60999")]]),
+    );
+    const real = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (init?.method === "PUT" && String(url).includes("/ports/60999")) {
+        await real(url, init);
+        throw new TypeError("fetch failed");
+      }
+      return real(url, init);
+    });
+    await expect(syncOrbleRoutes(CONFIG, "b", [AMIKAD])).rejects.toThrow(
+      /fetch failed/,
+    );
+    expect(ports.get(60999)).toBe("public");
+    expect(owned()).toEqual([[60999, "public"]]);
+  });
+});
+
 describe("a record the guest edits", () => {
   it("is not trusted when a member's port is written into it", async () => {
     const { ports, record } = fakeOrble(

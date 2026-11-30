@@ -26,10 +26,18 @@
  *     member shares later has a new token, so an old record played back
  *     cannot take it down. A public port's entry needs the port to be
  *     public; only amikad's port is.
- *   - A port is recorded as pending before it is shared, and confirmed with
- *     its token once shared. Amika never unshares a port it holds only as
- *     pending. A refresh confirms its ports after sharing them, so a
- *     revoke that ran in between cannot leave one unknown.
+ *   - A port is recorded as pending before it is shared or its access
+ *     changes, and confirmed with its token once shared. Amika never
+ *     unshares a port it holds only as pending. A refresh confirms its
+ *     ports after sharing them, so a revoke that ran in between cannot
+ *     leave one unknown.
+ *   - A public route holds nothing that tells one sharing of a port from
+ *     the next, so Amika never unshares a public port: only amikad's is,
+ *     and amikad checks its own token.
+ *   - Just before sharing a port it found unshared, Amika lists the ports
+ *     again, and a port a member shared since is theirs. Orble has no
+ *     share-if-absent, so a member sharing the same port in the moment of
+ *     Amika's own share can still be taken for Amika's.
  *
  *   Two writes racing, or an API key replaced, can lose ports from the
  *   record; they are then left shared, never someone else's taken down.
@@ -160,7 +168,10 @@ export async function syncOrbleRoutes(
     if (!listed) {
       released.push(port);
     } else if (isAmikas(entry, listed)) {
-      await unsharePort(config, box, port);
+      // A public route holds nothing that tells Amika's from one a member
+      // opened later on the same port, so Amika never unshares one. Only
+      // amikad's port is public, and amikad checks its own token.
+      if (entry !== "public") await unsharePort(config, box, port);
       released.push(port);
     } else if (entry !== PENDING) {
       // Shared again since, by someone else: no longer Amika's.
@@ -216,12 +227,33 @@ async function shareRecorded(
 ): Promise<Map<number, string>> {
   const urls = new Map<number, string>();
   if (access.size === 0) return urls;
+  // Pending before the share, also for a port whose access changes, so a
+  // share whose answer is lost is recorded from the listing after.
+  const added = new Set<number>();
   await updateRecord(config, box, (r) => {
-    for (const port of access.keys()) if (!r.has(port)) r.set(port, PENDING);
+    for (const [port, wanted] of access) {
+      const entry = r.get(port);
+      if (entry === undefined) added.add(port);
+      if (entry === undefined || entryAccess(entry) !== wanted) {
+        r.set(port, PENDING);
+      }
+    }
   });
+  // A port a member shared since the caller looked is theirs: used as it
+  // is, never claimed. Orble has no share-if-absent, so this narrows the
+  // window to the share itself rather than closing it.
+  const now = added.size > 0 ? await listShared(config, box) : new Map();
+  const theirs = [...added].filter((port) => now.has(port));
+  if (theirs.length > 0) {
+    await updateRecord(config, box, (r) => {
+      for (const port of theirs) r.delete(port);
+    });
+    for (const port of theirs) urls.set(port, listedUrl(now.get(port)!));
+  }
   const done = new Map<number, Entry>();
   try {
     for (const [port, wanted] of access) {
+      if (urls.has(port)) continue;
       const result = await sharePort(config, box, port, wanted);
       urls.set(port, result.url);
       done.set(port, result.entry);
@@ -230,7 +262,7 @@ async function shareRecorded(
     const shared = await listShared(config, box).catch(() => null);
     await updateRecord(config, box, (r) => {
       for (const port of access.keys()) {
-        if (done.has(port) || !shared) continue;
+        if (done.has(port) || urls.has(port) || !shared) continue;
         const listed = shared.get(port);
         if (!listed) r.delete(port);
         else if (r.get(port) === PENDING) r.set(port, entryOf(listed));
@@ -330,6 +362,12 @@ function isAmikas(entry: Entry, listed: ListedPort): boolean {
     );
   }
   return false;
+}
+
+/** The access a record entry stands for; pending stands for none. */
+function entryAccess(entry: Entry): Access | null {
+  if (entry === "public") return "public";
+  return entry.startsWith("token:") ? "token" : null;
 }
 
 /** The record entry of a port Orble lists, shared by Amika. */

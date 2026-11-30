@@ -70,7 +70,8 @@ or the name of a snapshot in the account.
   with a key made from the Orble API key, and a token port's entry holds a
   hash of its token, which Orble must still list before Amika unshares it.
   An edited or replayed record therefore makes Amika unshare less, never a
-  member's port.
+  member's port. A public route holds no such token, so Amika never
+  unshares a public port; only amikad's is, and amikad checks its own.
   Orble shares public and token ports only for an account that has added
   credit (`orble topup`), and at most 20 per account, so an account holds
   about 10 rigs that serve amikad and Pi Web, or 20 with amikad alone.
