@@ -15,7 +15,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { z } from "zod";
 import type { OrbleConfig } from "../config";
-import { OrbleApiError, requestJson } from "./client";
+import { isNotFound, OrbleApiError, requestJson, send } from "./client";
 
 /** The name Amika's placeholder key is registered under. */
 export const ORBLE_PLACEHOLDER_KEY_NAME = "amika-placeholder";
@@ -47,7 +47,27 @@ export async function addOrbleSshKey(
   });
 }
 
-/** Register the placeholder key when the account has no key at all. */
+/** Remove a key by its fingerprint. A key already gone is a no-op. */
+export async function deleteOrbleSshKey(
+  config: OrbleConfig,
+  fingerprint: string,
+): Promise<void> {
+  try {
+    const res = await send(
+      config,
+      "DELETE",
+      `/ssh-keys/${encodeURIComponent(fingerprint)}`,
+    );
+    await res.body?.cancel();
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
+  }
+}
+
+/**
+ * Register the placeholder key when the account has no key at all. Two
+ * creates racing on a new account may both add one; that is harmless.
+ */
 export async function ensureOrbleSshKey(config: OrbleConfig): Promise<void> {
   if ((await listOrbleSshKeys(config)).length > 0) return;
   await addOrbleSshKey(config, {

@@ -333,6 +333,36 @@ describe("createOrbleSandbox on an account with no SSH key", () => {
   });
 });
 
+describe("createOrbleSandbox when the placeholder key cannot be added", () => {
+  it("throws the key error, not a left-behind box", async () => {
+    const calls: Call[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ method: init.method ?? "GET", url, body: undefined });
+        if (url.endsWith("/boxes")) {
+          return new Response(
+            JSON.stringify({ error: "add an SSH key first" }),
+            { status: 400 },
+          );
+        }
+        return new Response(JSON.stringify({ error: "down" }), {
+          status: 503,
+        });
+      }),
+    );
+    const err = await createOrbleSandbox(ctx, CONFIG, {
+      name: "rig-1",
+      snapshot: "debian-13",
+      services: [],
+    }).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(SandboxLeftBehindError);
+    expect(String(err)).toMatch(/placeholder SSH key/);
+    // No box was made, so none is deleted.
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+  });
+});
+
 describe("createOrbleSandbox after a lost answer", () => {
   it("deletes only the box this create named", async () => {
     const calls: Call[] = [];

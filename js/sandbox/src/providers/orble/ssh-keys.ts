@@ -5,6 +5,7 @@
  */
 export {
   addOrbleSshKey,
+  deleteOrbleSshKey,
   ORBLE_PLACEHOLDER_KEY_NAME,
   type OrbleSshKey,
 } from "./internal/ssh-keys";

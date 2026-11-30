@@ -147,24 +147,28 @@ export async function createOrbleSandbox(
       json: body,
       timeoutMs: 5 * 60_000,
     });
-  try {
+  const sendCreate = async () => {
     try {
       await createBox();
     } catch (error) {
-      // An account with no SSH key gets no box. Amika does not use Orble's
-      // SSH, so a placeholder key that opens nothing is enough.
-      if (!isMissingSshKey(error)) throw error;
-      await withStepContext("orble create: placeholder SSH key", () =>
-        ensureOrbleSshKey(config),
-      );
-      await createBox();
+      // A 4xx made no box. Anything else may have, and the name, with this
+      // create's own random suffix, can only be that box: delete by it.
+      if (error instanceof OrbleApiError && error.status < 500) throw error;
+      if (await deletedBox(false)) throw error;
+      throw new SandboxLeftBehindError(name, error);
     }
+  };
+  try {
+    await sendCreate();
   } catch (error) {
-    // A 4xx made no box. Anything else may have, and the name, with this
-    // create's own random suffix, can only be that box: delete by it.
-    if (error instanceof OrbleApiError && error.status < 500) throw error;
-    if (await deletedBox(false)) throw error;
-    throw new SandboxLeftBehindError(name, error);
+    // An account with no SSH key gets no box. Amika does not use Orble's
+    // SSH, so a placeholder key that opens nothing is enough. No box was
+    // made, so a failure to add the key passes straight through.
+    if (!isMissingSshKey(error)) throw error;
+    await withStepContext("orble create: placeholder SSH key", () =>
+      ensureOrbleSshKey(config),
+    );
+    await sendCreate();
   }
   try {
     if (input.autoStopInterval === 0) await setKeepAwake(config, name, true);
