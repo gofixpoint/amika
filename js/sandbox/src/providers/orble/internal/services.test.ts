@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { refreshOrbleUrls, syncOrbleRoutes, tokenUrl } from "./services";
+import {
+  formatPorts,
+  OWNED_PORTS_PATH,
+  parsePorts,
+  refreshOrbleUrls,
+  syncOrbleRoutes,
+  tokenUrl,
+} from "./services";
 
 const CONFIG = { apiKey: "orble_test", apiUrl: "https://orble.test" };
 
@@ -27,16 +34,46 @@ interface Call {
   body: unknown;
 }
 
-/** Orble's shared ports for one box, in memory. */
-function fakeOrble(shared: Array<{ port: number; access: string }> = []) {
+/**
+ * Orble's shared ports for one box, in memory, and the box's record of the
+ * ports Amika owns (null: no record yet).
+ */
+function fakeOrble(
+  shared: Array<{ port: number; access: string }> = [],
+  owned: string | null = null,
+) {
   const calls: Call[] = [];
   const ports = new Map(shared.map((p) => [p.port, p.access]));
+  const record = { value: owned };
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit) => {
-      const path = new URL(url).pathname;
-      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      const parsed = new URL(url);
+      const path = parsed.pathname;
       const method = init.method ?? "GET";
+      if (path.endsWith("/files")) {
+        expect(parsed.searchParams.get("path")).toBe(OWNED_PORTS_PATH);
+        if (method === "PUT") {
+          record.value = new TextDecoder().decode(init.body as Uint8Array);
+          return new Response("{}");
+        }
+        if (record.value === null) {
+          return new Response(JSON.stringify({ error: "no such file" }), {
+            status: 404,
+          });
+        }
+        const bytes = Buffer.byteLength(record.value);
+        return new Response(
+          JSON.stringify({
+            content: record.value,
+            encoding: "utf-8",
+            offset: 0,
+            bytes,
+            size: bytes,
+          }),
+        );
+      }
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ method, path, body });
       const port = Number(path.match(/\/ports\/(\d+)/)?.[1]);
       const address = `https://p${port}-b.orble.tech/`;
@@ -64,7 +101,7 @@ function fakeOrble(shared: Array<{ port: number; access: string }> = []) {
       return new Response(JSON.stringify({ url: address, token: "rotated" }));
     }),
   );
-  return { calls, ports };
+  return { calls, ports, record };
 }
 
 describe("refreshOrbleUrls", () => {
@@ -96,9 +133,12 @@ describe("refreshOrbleUrls", () => {
 
   it("makes a token when sharing again returns none", async () => {
     const { calls } = fakeOrble();
-    vi.mocked(fetch).mockImplementationOnce(
-      async () =>
-        new Response(JSON.stringify({ url: "https://p3000-b.orble.tech/" })),
+    // Sharing answers without the token, as for a port shared before.
+    const real = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) =>
+      init?.method === "PUT" && String(url).includes("/ports/")
+        ? new Response(JSON.stringify({ url: "https://p3000-b.orble.tech/" }))
+        : real(url, init),
     );
     const { services } = await refreshOrbleUrls(CONFIG, "b", [WEB]);
     expect(services[0]!.url).toContain("orble_preview_token=rotated");
@@ -117,17 +157,38 @@ describe("refreshOrbleUrls", () => {
 });
 
 describe("syncOrbleRoutes", () => {
-  it("stops sharing unwanted public and token ports, not private ones", async () => {
-    const { ports } = fakeOrble([
-      { port: 60999, access: "public" },
-      { port: 3000, access: "token" },
-      { port: 8080, access: "private" },
-    ]);
+  it("stops sharing only Amika's unwanted ports", async () => {
+    const { ports } = fakeOrble(
+      [
+        { port: 60999, access: "public" },
+        { port: 3000, access: "token" },
+        // Shared by the account's members with `orble port`.
+        { port: 4000, access: "public" },
+        { port: 8080, access: "private" },
+      ],
+      "3000,60999",
+    );
     await syncOrbleRoutes(CONFIG, "b", [AMIKAD]);
     expect([...ports]).toEqual([
       [60999, "public"],
+      [4000, "public"],
       [8080, "private"],
     ]);
+  });
+
+  it("records the ports it shares, and keeps them recorded", async () => {
+    const { record } = fakeOrble();
+    await refreshOrbleUrls(CONFIG, "b", [AMIKAD, WEB]);
+    expect(record.value).toBe("3000,60999");
+    await syncOrbleRoutes(CONFIG, "b", [AMIKAD]);
+    // Kept: a refresh racing the revoke could share 3000 again.
+    expect(record.value).toBe("3000,60999");
+  });
+
+  it("removes nothing on a box with no record", async () => {
+    const { ports } = fakeOrble([{ port: 3000, access: "token" }]);
+    await syncOrbleRoutes(CONFIG, "b", []);
+    expect(ports.get(3000)).toBe("token");
   });
 
   it("shares a desired port that is missing or has the wrong access", async () => {
@@ -136,6 +197,13 @@ describe("syncOrbleRoutes", () => {
     expect(ports.get(60999)).toBe("public");
     expect(ports.get(3000)).toBe("token");
     expect(calls.filter((c) => c.method === "DELETE")).toHaveLength(0);
+  });
+});
+
+describe("the owned-ports record", () => {
+  it("reads back what it writes, ignoring what is not a port", () => {
+    expect(formatPorts([60999, 3000, 3000])).toBe("3000,60999");
+    expect([...parsePorts("3000, 60999,,x,0,70000")]).toEqual([3000, 60999]);
   });
 });
 

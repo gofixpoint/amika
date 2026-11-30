@@ -63,8 +63,10 @@ or the name of a snapshot in the account.
   `?orble_preview_token=`, and Orble answers 404 without it. A port whose
   services all authenticate every request themselves (`authenticatesItself`:
   amikad, behind its connect token) is shared public, so its URL has no
-  token and SSH's WebSocket reaches it. Route sync stops sharing public and
-  token ports no desired service uses, and leaves private ports alone.
+  token and SSH's WebSocket reaches it. The box's
+  `/home/agent/.amika-shared-ports` records the ports Amika shared, and
+  route sync stops sharing only those no desired service uses: a port the
+  account's members shared themselves is left alone.
   Orble shares public and token ports only for an account that has added
   credit (`orble topup`), and at most 20 per account, so an account holds
   about 10 rigs that serve amikad and Pi Web, or 20 with amikad alone.

@@ -11,17 +11,35 @@
  *   themselves (`authenticatesItself`: amikad, behind its connect token) is
  *   shared public instead, so its URL carries no token and SSH's WebSocket,
  *   which cannot send Orble's, reaches it.
- * - **Ownership.** A box is one rig's, made by Amika, so route sync stops
- *   sharing the public and token ports no desired service uses. A private
- *   port (open only to people signed in to the Orble account) is the
- *   account's own and left alone.
+ * - **Ownership.** A shared port has no labels, so the box's
+ *   {@link OWNED_PORTS_PATH} records the ports Amika shared, before it
+ *   shares them. Route sync stops sharing only recorded ports no desired
+ *   service uses, and leaves alone a port the Orble account's members
+ *   shared themselves (`orble port …`). A port stays recorded once added: a
+ *   refresh racing a revoke can share a revoked port again, and the next
+ *   sync must still know it as Amika's. Two writes racing can lose a port
+ *   from the record; it is then left shared, never someone else's taken
+ *   down.
  * - **Limits.** Orble shares public and token ports only for an account that
  *   has added credit, and at most 20 per account.
  */
 import { z } from "zod";
 import type { RefreshUrlsResult, SandboxService } from "../../provider";
 import type { OrbleConfig } from "../config";
-import { boxPath, isNotFound, requestJson, send } from "./client";
+import {
+  boxPath,
+  isNotFound,
+  OrbleApiError,
+  requestJson,
+  send,
+} from "./client";
+import { readOrbleFile, stageOrbleFile } from "./shell";
+
+/**
+ * The file listing the ports Amika shared, one comma-separated line. Under
+ * the login user's home, out of the rig user's.
+ */
+export const OWNED_PORTS_PATH = "/home/agent/.amika-shared-ports";
 
 /** Shared port URLs are HTTPS on the default port. */
 const PUBLIC_HTTPS_PORT = 443;
@@ -76,6 +94,7 @@ export async function refreshOrbleUrls(
   services: SandboxService[],
 ): Promise<RefreshUrlsResult> {
   const access = accessByPort(services);
+  await claimPorts(config, box, [...access.keys()]);
   const urls = new Map<number, string>();
   for (const [port, wanted] of access) {
     urls.set(port, await sharePort(config, box, port, wanted));
@@ -91,7 +110,7 @@ export async function refreshOrbleUrls(
 
 /**
  * Make the box's shared ports match `desired`: each desired port shared
- * with its access, and no other public or token port.
+ * with its access, and none of Amika's on any other.
  */
 export async function syncOrbleRoutes(
   config: OrbleConfig,
@@ -99,6 +118,8 @@ export async function syncOrbleRoutes(
   desired: SandboxService[],
 ): Promise<void> {
   const access = accessByPort(desired);
+  // Record the wanted ports before any is shared.
+  const owned = await claimPorts(config, box, [...access.keys()]);
   const shared = await requestJson(
     config,
     listedSchema,
@@ -106,8 +127,7 @@ export async function syncOrbleRoutes(
     boxPath(box, "/ports"),
   );
   for (const port of shared) {
-    const amikas = port.access === "public" || port.access === "token";
-    if (amikas && !access.has(port.port)) {
+    if (owned.has(port.port) && !access.has(port.port)) {
       await unsharePort(config, box, port.port);
     }
   }
@@ -165,6 +185,65 @@ async function unsharePort(
   } catch (error) {
     if (!isNotFound(error)) throw error;
   }
+}
+
+/**
+ * Add `ports` to the ports Amika owns, and return them all. A box with no
+ * record yet owns none.
+ */
+async function claimPorts(
+  config: OrbleConfig,
+  box: string,
+  ports: number[],
+): Promise<Set<number>> {
+  const owned = await readOwnedPorts(config, box);
+  const claimed = new Set([...owned, ...ports]);
+  if (claimed.size === owned.size) return owned;
+  await stageOrbleFile(
+    config,
+    box,
+    OWNED_PORTS_PATH,
+    new TextEncoder().encode(formatPorts(claimed)),
+  );
+  return claimed;
+}
+
+async function readOwnedPorts(
+  config: OrbleConfig,
+  box: string,
+): Promise<Set<number>> {
+  try {
+    const bytes = await readOrbleFile(config, box, OWNED_PORTS_PATH);
+    return parsePorts(new TextDecoder().decode(bytes));
+  } catch (error) {
+    if (isMissingFile(error)) return new Set();
+    throw error;
+  }
+}
+
+/** Orble's answer for a file that is not there. */
+function isMissingFile(error: unknown): boolean {
+  return (
+    isNotFound(error) ||
+    (error instanceof OrbleApiError &&
+      error.status === 400 &&
+      /no such file|not found|does not exist/i.test(error.message))
+  );
+}
+
+/** The ports a record lists. Exported for tests. */
+export function parsePorts(value: string): Set<number> {
+  const ports = new Set<number>();
+  for (const part of value.split(",")) {
+    const port = Number(part.trim());
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) ports.add(port);
+  }
+  return ports;
+}
+
+/** A record listing `ports`. Exported for tests. */
+export function formatPorts(ports: Iterable<number>): string {
+  return [...new Set(ports)].sort((a, b) => a - b).join(",");
 }
 
 /** The port's URL with its token in the query. Exported for tests. */
