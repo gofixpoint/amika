@@ -39,6 +39,7 @@ import {
   type OrbleBox,
 } from "./client";
 import { orbleBoxName } from "./names";
+import { ensureOrbleSshKey, isMissingSshKey } from "./ssh-keys";
 import { orbleShell, runOrbleScript } from "./shell";
 
 /**
@@ -140,12 +141,24 @@ export async function createOrbleSandbox(
     }
   };
 
-  try {
-    // Create returns once the box runs.
-    await requestJson(config, boxSchema, "POST", "/boxes", {
+  // Create returns once the box runs.
+  const createBox = () =>
+    requestJson(config, boxSchema, "POST", "/boxes", {
       json: body,
       timeoutMs: 5 * 60_000,
     });
+  try {
+    try {
+      await createBox();
+    } catch (error) {
+      // An account with no SSH key gets no box. Amika does not use Orble's
+      // SSH, so a placeholder key that opens nothing is enough.
+      if (!isMissingSshKey(error)) throw error;
+      await withStepContext("orble create: placeholder SSH key", () =>
+        ensureOrbleSshKey(config),
+      );
+      await createBox();
+    }
   } catch (error) {
     // A 4xx made no box. Anything else may have, and the name, with this
     // create's own random suffix, can only be that box: delete by it.
