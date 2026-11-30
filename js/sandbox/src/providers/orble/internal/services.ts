@@ -15,10 +15,12 @@
  *   {@link OWNED_PORTS_PATH} records the ports Amika shares. Route sync
  *   stops sharing only recorded ports no desired service uses, and leaves
  *   alone a port the Orble account's members shared themselves
- *   (`orble port …`). The record follows what Amika shares, so a port a
- *   member shares later is never mistaken for Amika's:
+ *   (`orble port …`). The record follows what Amika shares, so a member's
+ *   port is never mistaken for Amika's:
+ *   - A wanted port a member already shares is used as it is: its access
+ *     is not changed, and it is never recorded or unshared.
  *   - A port is recorded before it is shared, and dropped when the share
- *     fails.
+ *     fails and Orble does not list it as shared.
  *   - A port is dropped once Amika stops sharing it. A sync also drops a
  *     recorded port that is not shared at all and no service wants.
  *   - A refresh records its ports again after sharing them, so a revoke
@@ -65,8 +67,54 @@ const listedSchema = z.array(
   z.object({
     port: z.number(),
     access: z.string().nullish(),
+    url: z.string().nullish(),
+    token: z.string().nullish(),
   }),
 );
+
+type ListedPort = z.infer<typeof listedSchema>[number];
+
+/** The box's shared ports, by port. */
+async function listShared(
+  config: OrbleConfig,
+  box: string,
+): Promise<Map<number, ListedPort>> {
+  const listed = await requestJson(
+    config,
+    listedSchema,
+    "GET",
+    boxPath(box, "/ports"),
+  );
+  return new Map(listed.map((p) => [p.port, p]));
+}
+
+/**
+ * Split the wanted ports into Amika's and a member's: a port already shared
+ * and not in Amika's record is one the account's members shared themselves,
+ * which Amika uses as it is and never changes, records, or stops sharing.
+ */
+function splitByOwner(
+  access: Map<number, Access>,
+  owned: Set<number>,
+  shared: Map<number, ListedPort>,
+): { ours: Map<number, Access>; theirs: Map<number, ListedPort> } {
+  const ours = new Map<number, Access>();
+  const theirs = new Map<number, ListedPort>();
+  for (const [port, wanted] of access) {
+    const listed = shared.get(port);
+    if (listed && !owned.has(port)) theirs.set(port, listed);
+    else ours.set(port, wanted);
+  }
+  return { ours, theirs };
+}
+
+/** A member's port's URL, with its token when it has one. */
+function listedUrl(port: ListedPort): string {
+  if (!port.url) throw new Error(`Orble listed port ${port.port} with no URL`);
+  return port.access === "token" && port.token
+    ? tokenUrl(port.url, port.token)
+    : port.url;
+}
 
 function checkService(service: SandboxService): void {
   if (service.protocol !== "tcp") {
@@ -101,10 +149,16 @@ export async function refreshOrbleUrls(
   services: SandboxService[],
 ): Promise<RefreshUrlsResult> {
   const access = accessByPort(services);
-  const ports = [...access.keys()];
-  const urls = await shareClaimed(config, box, access);
+  const owned = await readOwnedPorts(config, box);
+  const { ours, theirs } = splitByOwner(
+    access,
+    owned,
+    await listShared(config, box),
+  );
+  const urls = await shareClaimed(config, box, ours);
   // Again after sharing: a revoke racing this refresh may have dropped one.
-  await claimPorts(config, box, ports);
+  await claimPorts(config, box, [...ours.keys()]);
+  for (const [port, listed] of theirs) urls.set(port, listedUrl(listed));
   return {
     services: services.map((service) => ({
       ...service,
@@ -125,33 +179,28 @@ export async function syncOrbleRoutes(
 ): Promise<void> {
   const access = accessByPort(desired);
   const owned = await readOwnedPorts(config, box);
-  const shared = await requestJson(
-    config,
-    listedSchema,
-    "GET",
-    boxPath(box, "/ports"),
-  );
-  const isShared = new Set(shared.map((p) => p.port));
+  const shared = await listShared(config, box);
   const released: number[] = [];
   for (const port of owned) {
     if (access.has(port)) continue;
-    if (isShared.has(port)) await unsharePort(config, box, port);
+    if (shared.has(port)) await unsharePort(config, box, port);
     released.push(port);
   }
   await releasePorts(config, box, released);
-  const have = new Map(shared.map((p) => [p.port, p.access]));
+  const { ours } = splitByOwner(access, owned, shared);
   const missing = new Map(
-    [...access].filter(([port, wanted]) => have.get(port) !== wanted),
+    [...ours].filter(([port, wanted]) => shared.get(port)?.access !== wanted),
   );
   await shareClaimed(config, box, missing);
-  // Wanted ports already shared are Amika's too, recorded or not.
-  await claimPorts(config, box, [...access.keys()]);
 }
 
 /**
  * Record `access`'s ports, share each, and return their URLs. When a share
- * fails, the ports this call recorded and did not share are dropped again,
- * so a refused share leaves no claim behind.
+ * fails, the ports this call recorded and Orble does not list as shared are
+ * dropped again, so a refused share leaves no claim behind. A share whose
+ * answer was lost may have gone through; one Orble lists stays recorded, so
+ * a later sync can still stop sharing it. When the listing fails too, the
+ * claims stay, and a sync drops any that turn out unshared.
  */
 async function shareClaimed(
   config: OrbleConfig,
@@ -165,8 +214,12 @@ async function shareClaimed(
       urls.set(port, await sharePort(config, box, port, wanted));
     }
   } catch (error) {
-    const unshared = [...added].filter((port) => !urls.has(port));
-    await releasePorts(config, box, unshared).catch(() => undefined);
+    const unconfirmed = [...added].filter((port) => !urls.has(port));
+    const shared = await listShared(config, box).catch(() => null);
+    if (shared) {
+      const unshared = unconfirmed.filter((port) => !shared.has(port));
+      await releasePorts(config, box, unshared).catch(() => undefined);
+    }
     throw error;
   }
   return urls;

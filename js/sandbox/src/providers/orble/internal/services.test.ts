@@ -80,7 +80,12 @@ function fakeOrble(
       if (method === "GET") {
         return new Response(
           JSON.stringify(
-            [...ports].map(([p, access]) => ({ port: p, access })),
+            [...ports].map(([p, access]) => ({
+              port: p,
+              access,
+              url: `https://p${p}-b.orble.tech/`,
+              ...(access === "token" ? { token: `tok-${p}` } : {}),
+            })),
           ),
         );
       }
@@ -227,10 +232,41 @@ describe("syncOrbleRoutes", () => {
     expect(record.value).toBe("60999");
   });
 
-  it("records a wanted port already shared but missing from the record", async () => {
-    const { record } = fakeOrble([{ port: 60999, access: "public" }]);
-    await syncOrbleRoutes(CONFIG, "b", [AMIKAD]);
-    expect(record.value).toBe("60999");
+  it("uses a member's wanted port as it is, and never takes it", async () => {
+    // A member shares 3000 publicly before an Amika service wants it.
+    const { ports, record, calls } = fakeOrble([
+      { port: 3000, access: "public" },
+    ]);
+    const { services } = await refreshOrbleUrls(CONFIG, "b", [WEB]);
+    expect(services[0]!.url).toBe("https://p3000-b.orble.tech/");
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await syncOrbleRoutes(CONFIG, "b", [WEB]);
+    expect(ports.get(3000)).toBe("public");
+    await syncOrbleRoutes(CONFIG, "b", []);
+    expect(ports.get(3000)).toBe("public");
+    expect(record.value ?? "").not.toContain("3000");
+  });
+
+  it("keeps the claim on a share whose answer was lost", async () => {
+    const { ports, record } = fakeOrble([], "60999");
+    const real = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (init?.method === "PUT" && String(url).includes("/ports/3000")) {
+        // Orble applies the share; every answer is lost.
+        await real(url, init);
+        throw new TypeError("fetch failed");
+      }
+      return real(url, init);
+    });
+    await expect(refreshOrbleUrls(CONFIG, "b", [WEB])).rejects.toThrow(
+      /fetch failed/,
+    );
+    expect(ports.get(3000)).toBe("token");
+    expect(record.value).toBe("3000,60999");
+    // So a later sync still stops sharing it.
+    vi.mocked(fetch).mockImplementation(real);
+    await syncOrbleRoutes(CONFIG, "b", []);
+    expect(ports.has(3000)).toBe(false);
   });
 
   it("removes nothing on a box with no record", async () => {
@@ -240,7 +276,10 @@ describe("syncOrbleRoutes", () => {
   });
 
   it("shares a desired port that is missing or has the wrong access", async () => {
-    const { calls, ports } = fakeOrble([{ port: 60999, access: "token" }]);
+    const { calls, ports } = fakeOrble(
+      [{ port: 60999, access: "token" }],
+      "60999",
+    );
     await syncOrbleRoutes(CONFIG, "b", [AMIKAD, WEB]);
     expect(ports.get(60999)).toBe("public");
     expect(ports.get(3000)).toBe("token");
