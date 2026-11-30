@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SandboxCtx } from "../../logger";
 import type { DaytonaConfig } from "./config";
+import { leftBehindSandboxId } from "../provider";
 import { fakeDaytonaSandbox } from "./internal/test-support";
 
 const fake = { current: fakeDaytonaSandbox() };
@@ -74,6 +75,19 @@ describe("a Daytona sandbox on Daytona's own image", () => {
       daytonaProvider(STOCK).sandboxes.create(ctx, INPUT),
     ).rejects.toThrow(/amika user/);
     expect(ops.deleteDaytonaSandbox).toHaveBeenCalledWith(STOCK, "sb-1");
+  });
+
+  it("names the sandbox when it can be neither set up nor deleted", async () => {
+    fake.current = fakeDaytonaSandbox((command) =>
+      command.includes("useradd")
+        ? { exitCode: 1, stderr: "useradd: failed" }
+        : {},
+    );
+    ops.deleteDaytonaSandbox.mockRejectedValue(new Error("delete failed"));
+    const error = await daytonaProvider(STOCK)
+      .sandboxes.create(ctx, INPUT)
+      .catch((e: unknown) => e);
+    expect(leftBehindSandboxId(error)).toBe("sb-1");
   });
 
   it("makes sure of the amika user at start", async () => {

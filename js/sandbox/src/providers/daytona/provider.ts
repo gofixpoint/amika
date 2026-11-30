@@ -7,6 +7,7 @@
  */
 import type { DaytonaConfig } from "./config";
 import { defineProvider } from "../shared/define-provider";
+import { SandboxLeftBehindError } from "../provider";
 import { DEFAULT_HOME_DIR } from "../../constants";
 import { daytonaCapabilities } from "./capabilities";
 import { SIGNED_URL_EXPIRY_S } from "./internal/types";
@@ -63,18 +64,22 @@ export default defineProvider(daytonaCapabilities, (config: DaytonaConfig) => ({
     create: async (ctx, input) => {
       const created = await createDaytonaSandbox(ctx, config, input);
       if (config.bootsStockImage) {
-        await withRigUser(config, created.providerSandboxId).catch(
-          async (error: unknown) => {
-            await deleteDaytonaSandbox(config, created.providerSandboxId).catch(
-              (cleanup: unknown) =>
-                ctx.logger.warn(
-                  { err: cleanup, sandboxId: created.providerSandboxId },
-                  "Could not delete a Daytona sandbox whose rig user failed",
-                ),
-            );
-            throw error;
-          },
-        );
+        const id = created.providerSandboxId;
+        await withRigUser(config, id).catch(async (error: unknown) => {
+          // A sandbox that cannot be deleted is named, so the caller can
+          // delete it later rather than leave it running.
+          const deleted = await deleteDaytonaSandbox(config, id).then(
+            () => true,
+            (cleanup: unknown) => {
+              ctx.logger.warn(
+                { err: cleanup, sandboxId: id },
+                "Could not delete a Daytona sandbox whose rig user failed",
+              );
+              return false;
+            },
+          );
+          throw deleted ? error : new SandboxLeftBehindError(id, error);
+        });
       }
       return created;
     },
