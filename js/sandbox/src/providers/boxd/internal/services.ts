@@ -12,12 +12,15 @@
  *   ports (80, 3000, 8080, ...), which would put a user's dev server on the
  *   open internet; pinning it to amikad's port ends that. One route means
  *   one port.
- * - **Nothing to serve.** A machine keeps its default route for good, so a
- *   sync that wants no service leaves the route pinned where it was: on
- *   amikad, which still checks its token on every connection.
- * - **Bot protection** is turned off. Its browser check would stop the
- *   CLI's SSH WebSocket and the server's status check, neither of which
- *   is a browser.
+ * - **Nothing to serve.** A machine keeps its default route for good, so
+ *   with no service to serve, create, refresh, and sync pin it to
+ *   {@link CLOSED_PORT} instead, where nothing listens. A rig made before
+ *   this, or without amikad, is pinned on its next refresh.
+ * - **Bot protection** is turned off while amikad is served. Its browser
+ *   check would stop the CLI's SSH WebSocket and the server's status check,
+ *   neither of which is a browser. The cost: any request to the URL, a
+ *   scanner's included, wakes a suspended machine and resets its idle
+ *   clock. amikad answers it with its status page only.
  */
 import type { RefreshUrlsResult, SandboxService } from "../../provider";
 import type { BoxdConfig } from "../config";
@@ -25,6 +28,12 @@ import { boxdClient } from "./client";
 
 /** Route URLs are HTTPS on the default port. */
 const PUBLIC_HTTPS_PORT = 443;
+
+/**
+ * Where the default route points when nothing is served: tcpmux, which no
+ * program on boxd's Ubuntu image listens on, and only root could.
+ */
+export const CLOSED_PORT = 1;
 
 /**
  * The one port `services` puts on the default route, or null for none.
@@ -65,7 +74,10 @@ export async function refreshBoxdUrls(
   services: SandboxService[],
 ): Promise<RefreshUrlsResult> {
   const port = boxdServedPort(services);
-  if (port === null) return { services: [] };
+  if (port === null) {
+    await closeDefaultRoute(config, machineId);
+    return { services: [] };
+  }
   const url = await pinDefaultRoute(config, machineId, port);
   return {
     services: services.map((service) => ({
@@ -76,14 +88,15 @@ export async function refreshBoxdUrls(
   };
 }
 
-/** Point the default route at the desired port; with none, leave it. */
+/** Point the default route at the desired port, or at none. */
 export async function syncBoxdRoutes(
   config: BoxdConfig,
   machineId: string,
   desired: SandboxService[],
 ): Promise<void> {
   const port = boxdServedPort(desired);
-  if (port !== null) await pinDefaultRoute(config, machineId, port);
+  if (port === null) await closeDefaultRoute(config, machineId);
+  else await pinDefaultRoute(config, machineId, port);
 }
 
 async function pinDefaultRoute(
@@ -95,4 +108,12 @@ async function pinDefaultRoute(
   await boxd.machines.proxies.setPort(machineId, port);
   await boxd.machines.setBotProtection(machineId, "off");
   return (await boxd.machines.get(machineId)).access.url;
+}
+
+/** Pin the default route where nothing listens, out of `auto` mode. */
+async function closeDefaultRoute(
+  config: BoxdConfig,
+  machineId: string,
+): Promise<void> {
+  await boxdClient(config).machines.proxies.setPort(machineId, CLOSED_PORT);
 }

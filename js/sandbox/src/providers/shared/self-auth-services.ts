@@ -62,15 +62,17 @@ function withUnserved(
 }
 
 /**
- * `served` back in `all`'s order, with each unserved service as given and no
- * URL.
+ * `all` with each served service as the provider returned it, matched by
+ * name and port, and every other service with no URL.
  */
 function mergeUnserved(
   served: SandboxService[],
   all: SandboxService[],
 ): SandboxService[] {
-  const queue = [...served];
-  return all.map((service) =>
-    isServed(service) ? (queue.shift() ?? service) : { ...service, url: "" },
-  );
+  const key = (s: SandboxService) => `${s.name}\0${s.containerPort}`;
+  const byKey = new Map(served.map((s) => [key(s), s]));
+  return all.map((service) => {
+    const returned = isServed(service) ? byKey.get(key(service)) : undefined;
+    return returned ?? { ...service, url: "" };
+  });
 }

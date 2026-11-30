@@ -6,8 +6,8 @@ import { selfAuthOnlyCreate, selfAuthOnlyServices } from "./self-auth-services";
 const AMIKAD: SandboxService = {
   name: "amikad",
   url: "",
-  hostPort: 60899,
-  containerPort: 60899,
+  hostPort: 60999,
+  containerPort: 60999,
   protocol: "tcp",
   authenticatesItself: true,
 };

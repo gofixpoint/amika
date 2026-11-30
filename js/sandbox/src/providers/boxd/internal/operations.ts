@@ -162,7 +162,7 @@ export async function createBoxdSandbox(
       rigUserOps(boxdShell(config, machine.id)).ensureRigUser(),
     );
     // Before anything in the machine listens, so the default route never
-    // follows a user's port.
+    // follows a user's port, whether or not amikad is served.
     await withStepContext("boxd create: default route", () =>
       syncBoxdRoutes(config, machine.id, input.services),
     );

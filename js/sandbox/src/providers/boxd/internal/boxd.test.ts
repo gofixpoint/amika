@@ -39,8 +39,8 @@ const CONFIG = { apiKey: "bxd_test" };
 const AMIKAD = {
   name: "amikad",
   url: "",
-  hostPort: 60899,
-  containerPort: 60899,
+  hostPort: 60999,
+  containerPort: 60999,
   protocol: "tcp" as const,
   authenticatesItself: true,
 };
@@ -118,7 +118,7 @@ describe("createBoxdSandbox", () => {
       services: [AMIKAD],
     });
     expect(created.services).toEqual([AMIKAD]);
-    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-4", 60899);
+    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-4", 60999);
     expect(machines.setBotProtection).toHaveBeenCalledWith("vm-4", "off");
   });
 
@@ -131,6 +131,16 @@ describe("createBoxdSandbox", () => {
       }),
     ).rejects.toThrow(/does not authenticate/);
     expect(machines.create).not.toHaveBeenCalled();
+  });
+
+  it("pins the route where nothing listens with no service", async () => {
+    machines.create.mockResolvedValue({ id: "vm-6", name: "rig-6" });
+    await createBoxdSandbox(ctx, CONFIG, {
+      name: "rig-6",
+      snapshot: "ubuntu:24.04",
+      services: [],
+    });
+    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-6", 1);
   });
 
   it("deletes the machine when the rig user cannot be made", async () => {
@@ -247,7 +257,7 @@ describe("services", () => {
     expect(services).toEqual([
       { ...AMIKAD, url: "https://rig-1.boxd.sh", hostPort: 443 },
     ]);
-    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-1", 60899);
+    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-1", 60999);
     expect(machines.setBotProtection).toHaveBeenCalledWith("vm-1", "off");
   });
 
@@ -268,12 +278,16 @@ describe("services", () => {
     ).rejects.toThrow(/one port/);
   });
 
-  it("leaves the route alone when nothing is wanted", async () => {
+  it("pins the route where nothing listens when nothing is wanted", async () => {
     await syncBoxdRoutes(CONFIG, "vm-1", []);
     expect(await refreshBoxdUrls(CONFIG, "vm-1", [])).toEqual({
       services: [],
     });
-    expect(machines.proxies.setPort).not.toHaveBeenCalled();
+    expect(machines.proxies.setPort.mock.calls).toEqual([
+      ["vm-1", 1],
+      ["vm-1", 1],
+    ]);
+    expect(machines.setBotProtection).not.toHaveBeenCalled();
   });
 });
 

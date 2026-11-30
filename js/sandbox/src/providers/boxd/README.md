@@ -45,9 +45,12 @@ image) or another image ref boxd accepts.
   every refresh. Pinning also stops the route's `auto` mode, which would
   otherwise follow any common port the machine listens on (80, 3000,
   8080, ...) and publish it. The route takes one port, and a machine
-  keeps it for good: a sync that wants no service leaves it pinned to
-  amikad. Bot protection is turned off, since its browser check would
-  stop the SSH WebSocket and the server's status check.
+  keeps it for good: with no service to serve, it is pinned to port 1,
+  where nothing listens, at create and on every refresh and sync. Bot
+  protection is turned off while amikad is served, since its browser
+  check would stop the SSH WebSocket and the server's status check. Any
+  request to the URL then wakes a suspended machine; amikad answers it
+  with its status page only.
 - **Not supported:**
   - Snapshots: a boxd snapshot always keeps memory and running programs,
     which a scrub before capture cannot clean.
