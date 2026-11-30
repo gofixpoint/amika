@@ -91,7 +91,7 @@ describe("a Daytona sandbox on Daytona's own image", () => {
     await daytonaProvider(STOCK)
       .sandboxes.get("sb-1")
       .writeFile("/home/amika/notes.txt", "hi");
-    expect(uploads[0]).toMatch(/^\/var\/lib\/amika-staging\//);
+    expect(uploads[0]).toMatch(/^\/run\/amika-staging\//);
   });
 
   it("clones over exec rather than Daytona's native clone", () => {

@@ -12,6 +12,10 @@
  *   starts outlives it.
  * - **Streaming** uses a process session, whose command id lets its output
  *   be followed while it runs; the exit code is read from the session after.
+ * - **Reads** go through the command's output (base64), as on boat, Orble
+ *   and boxd. A read through a staged copy would need the staging folder
+ *   before its first command, as whichever user the daemon runs as, and
+ *   `/run` lets neither user make it.
  * - **Staging** uploads into {@link DAYTONA_STAGING_DIR}, owned by whichever
  *   user the Daytona daemon runs as. Provisioning later restarts the daemon
  *   as `amika` (sandbox-provisioning's `vm-user.ts`), after which `daytona`'s
@@ -25,14 +29,28 @@ import type { DaytonaConfig } from "../config";
 import { getDaytonaClient } from "./client";
 import { buildDaytonaCommand, executeCommand } from "./commands";
 
-/** Where staged files go; the daemon's user owns it, mode 0700. */
-export const DAYTONA_STAGING_DIR = "/var/lib/amika-staging";
+/**
+ * Where staged files go; the daemon's user owns it, mode 0700. Under `/run`,
+ * which is cleared at boot, so a staged secret a crash left behind is gone
+ * after a restart and never lands in a snapshot of the disk.
+ */
+export const DAYTONA_STAGING_DIR = "/run/amika-staging";
 
 export function daytonaShell(
   config: DaytonaConfig,
   sandboxId: string,
 ): VendorShell {
-  const sandbox = () => getDaytonaClient(config).get(sandboxId);
+  // Fetched once per shell: a provisioning adapter keeps one shell for its
+  // many calls, and each fetch is a Daytona API request.
+  let fetched: ReturnType<ReturnType<typeof getDaytonaClient>["get"]> | null =
+    null;
+  const sandbox = () =>
+    (fetched ??= getDaytonaClient(config)
+      .get(sandboxId)
+      .catch((error) => {
+        fetched = null;
+        throw error;
+      }));
   return {
     run: async (script) => executeCommand(await sandbox(), script),
     stream: async (script, handlers) =>
