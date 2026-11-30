@@ -5,17 +5,19 @@
  * boxd machines are Ubuntu microVMs with a gRPC API for lifecycle,
  * commands (streamed), files, labels, and the org's size quota. A boxd
  * snapshot always keeps memory and running programs, where a scrub cannot
- * remove secrets, so snapshots are off. boxd's HTTPS URLs answer anyone,
- * with no token, so there are no service URLs. An API key cannot link an
- * SSH key, so there is no minted SSH access. Machines can be deleted at a
- * fixed time but not after an idle period, so there is no auto-delete.
+ * remove secrets, so snapshots are off. Services get named HTTPS routes
+ * with no token, as E2B's port URLs have none; each service guards
+ * itself.
+ * An API key cannot link an SSH key, so there is no minted SSH access. Machines can
+ * be deleted at a fixed time but not after an idle period, so there is no
+ * auto-delete.
  */
 import type { SandboxProviderCapabilities } from "../provider";
 
 export const boxdCapabilities: SandboxProviderCapabilities = {
   lifecycle: true,
   ssh: false,
-  services: false,
+  services: true,
   exec: true,
   listSandboxes: true,
   streaming: true,

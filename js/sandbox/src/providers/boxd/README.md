@@ -37,11 +37,24 @@ image) or another image ref boxd accepts.
   machine, so `stop` wakes it first.
 - **Exec.** boxd's `Exec` stream, with stdout and stderr apart. boxd has no
   time limit; the provider stops a command after 30 minutes.
+- **Services.** Each service port gets a named HTTPS route, `amika-<port>`,
+  at `https://amika-<port>.<machine>.<zone>`. Like E2B's port URLs, it has
+  no token: anyone with the address reaches the port, and each service
+  guards itself (amikad checks its connect token). A new route answers
+  once boxd has its certificate, in about 20 seconds. Route sync deletes
+  only `amika-` routes on ports no service uses.
+- **The default route.** Every machine also has `https://<machine>.<zone>`,
+  which in its `auto` mode follows any common port the machine listens on
+  (80, 3000, 8080, ...) and would publish it. Create, refresh, and sync pin
+  it to port 1, where nothing listens.
+- **Bot protection** is left as the boxd org sets it. Named routes are not
+  held to its browser check, so the SSH WebSocket and the server's status
+  check pass.
 - **Not supported:**
   - Snapshots: a boxd snapshot always keeps memory and running programs,
     which a scrub before capture cannot clean.
-  - Service URLs: boxd's HTTPS URLs answer anyone, with no token.
-  - Minted SSH access: an API key cannot link an SSH key.
+  - Minted SSH access: an API key cannot link an SSH key. Amika's SSH
+    goes through amikad's named route.
   - Auto-delete.
 
 ## Running the contract suite

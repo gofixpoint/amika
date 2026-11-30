@@ -7,6 +7,9 @@
  * - boxd logs in as `boxd`. Commands and files run as the `amika` rig user,
  *   home `/home/amika`, through `sudo` (`../shared/rig-user.ts`).
  * - `stop` powers the machine off; its disk stays.
+ * - Each service port gets a named HTTPS route, `amika-<port>`, with no
+ *   token, as on E2B; the machine's default route is closed
+ *   (`./internal/services`).
  */
 import type { BoxdConfig } from "./config";
 import { boxdCapabilities } from "./capabilities";
@@ -22,12 +25,16 @@ import {
   startBoxdSandbox,
   stopBoxdSandbox,
 } from "./internal/operations";
+import { refreshBoxdUrls, syncBoxdRoutes } from "./internal/services";
 import { boxdShell } from "./internal/shell";
 
 export { openBoxdAdapter } from "./internal/adapter";
 
-/** Signed URLs do not apply (no services); the contract needs a value. */
-const BOXD_URL_TTL_S = 3600;
+/**
+ * boxd's URLs carry no token and do not expire; a refresh a day re-checks
+ * the routes.
+ */
+const BOXD_URL_TTL_S = 24 * 60 * 60;
 
 export default defineProvider(boxdCapabilities, (config: BoxdConfig) => {
   const ops = (id: string) => rigUserOps(boxdShell(config, id));
@@ -54,6 +61,11 @@ export default defineProvider(boxdCapabilities, (config: BoxdConfig) => {
     files: {
       read: (id, path, opts) => ops(id).readFile(path, opts),
       write: (id, path, content) => ops(id).writeFile(path, content),
+    },
+
+    services: {
+      refreshUrls: (id, services) => refreshBoxdUrls(config, id, services),
+      syncRoutes: (id, desired) => syncBoxdRoutes(config, id, desired),
     },
 
     listing: { list: () => listBoxdSandboxes(config) },

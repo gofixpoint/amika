@@ -29,6 +29,7 @@ import { rigUserOps } from "../../shared/rig-user";
 import type { BoxdConfig } from "../config";
 import { boxdClient, isNotFound } from "./client";
 import { boxdMachineName } from "./names";
+import { syncBoxdRoutes } from "./services";
 import { boxdShell, runBoxdScript } from "./shell";
 
 /** How long `stop` waits for the guest's `sync` before powering off. */
@@ -152,6 +153,12 @@ export async function createBoxdSandbox(
     throw error;
   }
   try {
+    // First, while the machine is still booting: the default route is
+    // closed before anything it boots listens, and each service's route has
+    // its certificate sooner. boxd takes routes before the machine is ready.
+    await withStepContext("boxd create: routes", () =>
+      syncBoxdRoutes(config, machine.id, input.services),
+    );
     await withStepContext("boxd create: wait until ready", () =>
       boxd.machines.waitUntilReady(machine.id, { timeout: 5 * 60_000 }),
     );
