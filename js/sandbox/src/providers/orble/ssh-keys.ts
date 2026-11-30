@@ -1,12 +1,11 @@
 /**
- * The Orble account's SSH keys, for a control plane that registers a
- * customer's key when an account is connected. Create registers a
- * placeholder by itself when an account has none (`./internal/ssh-keys`).
+ * The Orble account's SSH keys, for a control plane that checks at connect
+ * that an account has one, which Orble needs before it creates a box.
  */
 export {
-  addOrbleSshKey,
-  deleteOrbleSshKey,
-  ORBLE_PLACEHOLDER_KEY_NAME,
+  listOrbleSshKeys,
+  ORBLE_SSH_KEY_REQUIRED_MESSAGE,
+  OrbleSshKeyRequiredError,
   type OrbleSshKey,
 } from "./internal/ssh-keys";
 export { OrbleApiError } from "./internal/client";
