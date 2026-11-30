@@ -71,10 +71,13 @@ describe("a Daytona sandbox on Daytona's own image", () => {
         ? { exitCode: 1, stderr: "useradd: failed" }
         : {},
     );
-    await expect(
-      daytonaProvider(STOCK).sandboxes.create(ctx, INPUT),
-    ).rejects.toThrow(/amika user/);
+    const error = await daytonaProvider(STOCK)
+      .sandboxes.create(ctx, INPUT)
+      .catch((e: unknown) => e);
+    expect(String(error)).toMatch(/amika user/);
     expect(ops.deleteDaytonaSandbox).toHaveBeenCalledWith(STOCK, "sb-1");
+    // Deleted, so nothing is left behind to name.
+    expect(leftBehindSandboxId(error)).toBeNull();
   });
 
   it("names the sandbox when it can be neither set up nor deleted", async () => {
