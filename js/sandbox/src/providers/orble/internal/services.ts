@@ -12,26 +12,31 @@
  *   shared public instead, so its URL carries no token and SSH's WebSocket,
  *   which cannot send Orble's, reaches it.
  * - **Ownership.** A shared port has no labels, so the box's
- *   {@link OWNED_PORTS_PATH} records the ports Amika shares. Route sync
- *   stops sharing only recorded ports no desired service uses, and leaves
- *   alone a port the Orble account's members shared themselves
- *   (`orble port …`). The record follows what Amika shares, so a member's
- *   port is never mistaken for Amika's:
- *   - A wanted port a member already shares is used as it is: its access
- *     is not changed, and it is never recorded or unshared.
- *   - A port is recorded before it is shared, and dropped when the share
- *     fails and Orble does not list it as shared.
- *   - A port is dropped once Amika stops sharing it. A sync also drops a
- *     recorded port that is not shared at all and no service wants.
- *   - A refresh records its ports again after sharing them, so a revoke
- *     that ran in between cannot leave a port it shared unknown; the next
- *     sync stops sharing it.
+ *   {@link OWNED_PORTS_PATH} records the ports Amika shares, and route sync
+ *   stops sharing only those. A port the Orble account's members shared
+ *   themselves (`orble port …`) is never changed or unshared, even when a
+ *   service wants it: Amika then uses it as it is.
+ * - **A record the guest cannot forge.** The file is in the box, where the
+ *   rig user has sudo, so Amika trusts it only as far as it can check it:
+ *   - It is signed with a key made from the Orble API key, which the guest
+ *     does not have, and names its box. An edited, copied or forged record
+ *     reads as no record, which makes Amika unshare nothing.
+ *   - A token port's entry holds a hash of the port's token, and Amika
+ *     unshares the port only while Orble still lists that token. A port a
+ *     member shares later has a new token, so an old record played back
+ *     cannot take it down. A public port's entry needs the port to be
+ *     public; only amikad's port is.
+ *   - A port is recorded as pending before it is shared, and confirmed with
+ *     its token once shared. Amika never unshares a port it holds only as
+ *     pending. A refresh confirms its ports after sharing them, so a
+ *     revoke that ran in between cannot leave one unknown.
  *
- *   Two writes racing can still lose a port from the record; it is then
- *   left shared, never someone else's taken down.
+ *   Two writes racing, or an API key replaced, can lose ports from the
+ *   record; they are then left shared, never someone else's taken down.
  * - **Limits.** Orble shares public and token ports only for an account that
  *   has added credit, and at most 20 per account.
  */
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { RefreshUrlsResult, SandboxService } from "../../provider";
 import type { OrbleConfig } from "../config";
@@ -45,8 +50,9 @@ import {
 import { readOrbleFile, stageOrbleFile } from "./shell";
 
 /**
- * The file listing the ports Amika shared, one comma-separated line. Under
- * the login user's home, out of the rig user's.
+ * The record of the ports Amika shares. Under the login user's home, out of
+ * the rig user's reach without sudo; see the module comment for why it is
+ * signed all the same.
  */
 export const OWNED_PORTS_PATH = "/home/agent/.amika-shared-ports";
 
@@ -57,6 +63,14 @@ const PUBLIC_HTTPS_PORT = 443;
 const TOKEN_QUERY_PARAM = "orble_preview_token";
 
 type Access = "public" | "token";
+
+/**
+ * What the record holds for a port: `pending` before its share, `public`,
+ * or `token:<hash>` with a hash of its token.
+ */
+type Entry = string;
+
+const PENDING = "pending";
 
 const sharedSchema = z.object({
   url: z.string(),
@@ -74,47 +88,11 @@ const listedSchema = z.array(
 
 type ListedPort = z.infer<typeof listedSchema>[number];
 
-/** The box's shared ports, by port. */
-async function listShared(
-  config: OrbleConfig,
-  box: string,
-): Promise<Map<number, ListedPort>> {
-  const listed = await requestJson(
-    config,
-    listedSchema,
-    "GET",
-    boxPath(box, "/ports"),
-  );
-  return new Map(listed.map((p) => [p.port, p]));
-}
-
-/**
- * Split the wanted ports into Amika's and a member's: a port already shared
- * and not in Amika's record is one the account's members shared themselves,
- * which Amika uses as it is and never changes, records, or stops sharing.
- */
-function splitByOwner(
-  access: Map<number, Access>,
-  owned: Set<number>,
-  shared: Map<number, ListedPort>,
-): { ours: Map<number, Access>; theirs: Map<number, ListedPort> } {
-  const ours = new Map<number, Access>();
-  const theirs = new Map<number, ListedPort>();
-  for (const [port, wanted] of access) {
-    const listed = shared.get(port);
-    if (listed && !owned.has(port)) theirs.set(port, listed);
-    else ours.set(port, wanted);
-  }
-  return { ours, theirs };
-}
-
-/** A member's port's URL, with its token when it has one. */
-function listedUrl(port: ListedPort): string {
-  if (!port.url) throw new Error(`Orble listed port ${port.port} with no URL`);
-  return port.access === "token" && port.token
-    ? tokenUrl(port.url, port.token)
-    : port.url;
-}
+const recordSchema = z.object({
+  box: z.string(),
+  ports: z.record(z.string(), z.string()),
+  mac: z.string(),
+});
 
 function checkService(service: SandboxService): void {
   if (service.protocol !== "tcp") {
@@ -149,15 +127,10 @@ export async function refreshOrbleUrls(
   services: SandboxService[],
 ): Promise<RefreshUrlsResult> {
   const access = accessByPort(services);
-  const owned = await readOwnedPorts(config, box);
-  const { ours, theirs } = splitByOwner(
-    access,
-    owned,
-    await listShared(config, box),
-  );
-  const urls = await shareClaimed(config, box, ours);
-  // Again after sharing: a revoke racing this refresh may have dropped one.
-  await claimPorts(config, box, [...ours.keys()]);
+  const record = await readRecord(config, box);
+  const shared = await listShared(config, box);
+  const { ours, theirs } = splitByOwner(access, record, shared);
+  const urls = await shareRecorded(config, box, ours);
   for (const [port, listed] of theirs) urls.set(port, listedUrl(listed));
   return {
     services: services.map((service) => ({
@@ -178,63 +151,112 @@ export async function syncOrbleRoutes(
   desired: SandboxService[],
 ): Promise<void> {
   const access = accessByPort(desired);
-  const owned = await readOwnedPorts(config, box);
+  const record = await readRecord(config, box);
   const shared = await listShared(config, box);
   const released: number[] = [];
-  for (const port of owned) {
+  for (const [port, entry] of record) {
     if (access.has(port)) continue;
-    if (shared.has(port)) await unsharePort(config, box, port);
-    released.push(port);
+    const listed = shared.get(port);
+    if (!listed) {
+      released.push(port);
+    } else if (isAmikas(entry, listed)) {
+      await unsharePort(config, box, port);
+      released.push(port);
+    } else if (entry !== PENDING) {
+      // Shared again since, by someone else: no longer Amika's.
+      released.push(port);
+    }
   }
-  await releasePorts(config, box, released);
-  const { ours } = splitByOwner(access, owned, shared);
+  await updateRecord(config, box, (r) => {
+    for (const port of released) r.delete(port);
+  });
+  const { ours } = splitByOwner(access, record, shared);
   const missing = new Map(
     [...ours].filter(([port, wanted]) => shared.get(port)?.access !== wanted),
   );
-  await shareClaimed(config, box, missing);
+  await shareRecorded(config, box, missing);
 }
 
 /**
- * Record `access`'s ports, share each, and return their URLs. When a share
- * fails, the ports this call recorded and Orble does not list as shared are
- * dropped again, so a refused share leaves no claim behind. A share whose
- * answer was lost may have gone through; one Orble lists stays recorded, so
- * a later sync can still stop sharing it. When the listing fails too, the
- * claims stay, and a sync drops any that turn out unshared.
+ * Split the wanted ports into Amika's and a member's. A port already shared
+ * is Amika's only when the record holds it as Amika's (or pending); any
+ * other shared port is one the account's members shared themselves, which
+ * Amika uses as it is and never changes, records, or stops sharing.
  */
-async function shareClaimed(
+function splitByOwner(
+  access: Map<number, Access>,
+  record: Map<number, Entry>,
+  shared: Map<number, ListedPort>,
+): { ours: Map<number, Access>; theirs: Map<number, ListedPort> } {
+  const ours = new Map<number, Access>();
+  const theirs = new Map<number, ListedPort>();
+  for (const [port, wanted] of access) {
+    const listed = shared.get(port);
+    const entry = record.get(port);
+    const amikas =
+      !listed ||
+      (entry !== undefined && (entry === PENDING || isAmikas(entry, listed)));
+    if (amikas) ours.set(port, wanted);
+    else theirs.set(port, listed);
+  }
+  return { ours, theirs };
+}
+
+/**
+ * Record `access`'s ports as pending, share each, then record each with its
+ * token, and return their URLs. When a share fails, a pending port Orble
+ * does not list as shared is dropped again, so a refused share leaves no
+ * claim behind; one Orble lists (a share whose answer was lost) is recorded
+ * from the listing, so a later sync can still stop sharing it.
+ */
+async function shareRecorded(
   config: OrbleConfig,
   box: string,
   access: Map<number, Access>,
 ): Promise<Map<number, string>> {
-  const added = await claimPorts(config, box, [...access.keys()]);
   const urls = new Map<number, string>();
+  if (access.size === 0) return urls;
+  await updateRecord(config, box, (r) => {
+    for (const port of access.keys()) if (!r.has(port)) r.set(port, PENDING);
+  });
+  const done = new Map<number, Entry>();
   try {
     for (const [port, wanted] of access) {
-      urls.set(port, await sharePort(config, box, port, wanted));
+      const result = await sharePort(config, box, port, wanted);
+      urls.set(port, result.url);
+      done.set(port, result.entry);
     }
   } catch (error) {
-    const unconfirmed = [...added].filter((port) => !urls.has(port));
     const shared = await listShared(config, box).catch(() => null);
-    if (shared) {
-      const unshared = unconfirmed.filter((port) => !shared.has(port));
-      await releasePorts(config, box, unshared).catch(() => undefined);
-    }
+    await updateRecord(config, box, (r) => {
+      for (const port of access.keys()) {
+        if (done.has(port) || !shared) continue;
+        const listed = shared.get(port);
+        if (!listed) r.delete(port);
+        else if (r.get(port) === PENDING) r.set(port, entryOf(listed));
+      }
+      for (const [port, entry] of done) r.set(port, entry);
+    }).catch(() => undefined);
     throw error;
   }
+  // After sharing: a revoke racing this call may have dropped one.
+  await updateRecord(config, box, (r) => {
+    for (const [port, entry] of done) r.set(port, entry);
+  });
   return urls;
 }
 
 /**
- * Share `port` with `access` and return its URL, with the token in its
- * query for a token port. Sharing a shared port again returns it as it is.
+ * Share `port` with `access`, and return its URL, with the token in its
+ * query for a token port, and its record entry. Sharing a shared port again
+ * returns it as it is.
  */
 async function sharePort(
   config: OrbleConfig,
   box: string,
   port: number,
   access: Access,
-): Promise<string> {
+): Promise<{ url: string; entry: Entry }> {
   const shared = await requestJson(
     config,
     sharedSchema,
@@ -242,7 +264,7 @@ async function sharePort(
     boxPath(box, `/ports/${port}`),
     { json: { access } },
   );
-  if (access === "public") return shared.url;
+  if (access === "public") return { url: shared.url, entry: "public" };
   // A port already shared by token may come back without its token; a new
   // one is then made, which retires the old.
   const token =
@@ -258,7 +280,7 @@ async function sharePort(
   if (!token) {
     throw new Error(`Orble returned no token for port ${port} of ${box}`);
   }
-  return tokenUrl(shared.url, token);
+  return { url: tokenUrl(shared.url, token), entry: tokenEntry(token) };
 }
 
 /** Stop sharing `port`. A port already unshared is a no-op. */
@@ -275,57 +297,151 @@ async function unsharePort(
   }
 }
 
+/** The box's shared ports, by port. */
+async function listShared(
+  config: OrbleConfig,
+  box: string,
+): Promise<Map<number, ListedPort>> {
+  const listed = await requestJson(
+    config,
+    listedSchema,
+    "GET",
+    boxPath(box, "/ports"),
+  );
+  return new Map(listed.map((p) => [p.port, p]));
+}
+
+/** A member's port's URL, with its token when it has one. */
+function listedUrl(port: ListedPort): string {
+  if (!port.url) throw new Error(`Orble listed port ${port.port} with no URL`);
+  return port.access === "token" && port.token
+    ? tokenUrl(port.url, port.token)
+    : port.url;
+}
+
+/** Whether `listed` is still the port Amika recorded as `entry`. */
+function isAmikas(entry: Entry, listed: ListedPort): boolean {
+  if (entry === "public") return listed.access === "public";
+  if (entry.startsWith("token:")) {
+    return (
+      listed.access === "token" &&
+      !!listed.token &&
+      entry === tokenEntry(listed.token)
+    );
+  }
+  return false;
+}
+
+/** The record entry of a port Orble lists, shared by Amika. */
+function entryOf(listed: ListedPort): Entry {
+  return listed.access === "token" && listed.token
+    ? tokenEntry(listed.token)
+    : listed.access === "public"
+      ? "public"
+      : PENDING;
+}
+
+function tokenEntry(token: string): Entry {
+  return `token:${createHash("sha256").update(token).digest("hex").slice(0, 32)}`;
+}
+
 /**
- * Add `ports` to the ports Amika owns, and return those that were not
- * owned before. A box with no record yet owns none.
+ * The record's ports, or none when the box has no record, or one that is
+ * not Amika's (unsigned, edited, or another box's).
  */
-async function claimPorts(
+async function readRecord(
   config: OrbleConfig,
   box: string,
-  ports: number[],
-): Promise<Set<number>> {
-  const owned = await readOwnedPorts(config, box);
-  const added = new Set(ports.filter((port) => !owned.has(port)));
-  if (added.size > 0) await writeOwnedPorts(config, box, [...owned, ...added]);
-  return added;
+): Promise<Map<number, Entry>> {
+  let text: string;
+  try {
+    text = new TextDecoder().decode(
+      await readOrbleFile(config, box, OWNED_PORTS_PATH),
+    );
+  } catch (error) {
+    if (isMissingFile(error)) return new Map();
+    throw error;
+  }
+  return parseRecord(config, box, text);
 }
 
-/** Drop `ports` from the ports Amika owns. */
-async function releasePorts(
+/** Read the record, change it, and write it back signed. */
+async function updateRecord(
   config: OrbleConfig,
   box: string,
-  ports: number[],
+  change: (record: Map<number, Entry>) => void,
 ): Promise<void> {
-  if (ports.length === 0) return;
-  const owned = await readOwnedPorts(config, box);
-  const kept = [...owned].filter((port) => !ports.includes(port));
-  if (kept.length < owned.size) await writeOwnedPorts(config, box, kept);
-}
-
-async function writeOwnedPorts(
-  config: OrbleConfig,
-  box: string,
-  ports: Iterable<number>,
-): Promise<void> {
+  const record = await readRecord(config, box);
+  const before = formatRecord(config, box, record);
+  change(record);
+  const after = formatRecord(config, box, record);
+  if (after === before) return;
   await stageOrbleFile(
     config,
     box,
     OWNED_PORTS_PATH,
-    new TextEncoder().encode(formatPorts(ports)),
+    new TextEncoder().encode(after),
   );
 }
 
-async function readOwnedPorts(
+/** A signed record of `record` for `box`. Exported for tests. */
+export function formatRecord(
   config: OrbleConfig,
   box: string,
-): Promise<Set<number>> {
+  record: Map<number, Entry>,
+): string {
+  const ports = Object.fromEntries(
+    [...record].sort(([a], [b]) => a - b).map(([port, e]) => [String(port), e]),
+  );
+  return JSON.stringify({ box, ports, mac: recordMac(config, box, ports) });
+}
+
+/**
+ * The ports of a record for `box` that Amika signed; none for any other
+ * text. Exported for tests.
+ */
+export function parseRecord(
+  config: OrbleConfig,
+  box: string,
+  text: string,
+): Map<number, Entry> {
+  let parsed: z.infer<typeof recordSchema>;
   try {
-    const bytes = await readOrbleFile(config, box, OWNED_PORTS_PATH);
-    return parsePorts(new TextDecoder().decode(bytes));
-  } catch (error) {
-    if (isMissingFile(error)) return new Set();
-    throw error;
+    parsed = recordSchema.parse(JSON.parse(text));
+  } catch {
+    return new Map();
   }
+  const mac = Buffer.from(recordMac(config, box, parsed.ports), "hex");
+  const given = Buffer.from(parsed.mac, "hex");
+  if (
+    parsed.box !== box ||
+    given.length !== mac.length ||
+    !timingSafeEqual(given, mac)
+  ) {
+    return new Map();
+  }
+  const record = new Map<number, Entry>();
+  for (const [key, entry] of Object.entries(parsed.ports)) {
+    const port = Number(key);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      record.set(port, entry);
+    }
+  }
+  return record;
+}
+
+/** The record's signature, with a key made from the Orble API key. */
+function recordMac(
+  config: OrbleConfig,
+  box: string,
+  ports: Record<string, string>,
+): string {
+  const key = createHash("sha256")
+    .update(`amika orble port record\0${config.apiKey}`)
+    .digest();
+  return createHmac("sha256", key)
+    .update(JSON.stringify({ box, ports }))
+    .digest("hex");
 }
 
 /** Orble's answer for a file that is not there. */
@@ -336,21 +452,6 @@ function isMissingFile(error: unknown): boolean {
       error.status === 400 &&
       /no such file|not found|does not exist/i.test(error.message))
   );
-}
-
-/** The ports a record lists. Exported for tests. */
-export function parsePorts(value: string): Set<number> {
-  const ports = new Set<number>();
-  for (const part of value.split(",")) {
-    const port = Number(part.trim());
-    if (Number.isInteger(port) && port >= 1 && port <= 65535) ports.add(port);
-  }
-  return ports;
-}
-
-/** A record listing `ports`. Exported for tests. */
-export function formatPorts(ports: Iterable<number>): string {
-  return [...new Set(ports)].sort((a, b) => a - b).join(",");
 }
 
 /** The port's URL with its token in the query. Exported for tests. */

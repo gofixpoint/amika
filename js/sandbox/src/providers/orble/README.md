@@ -64,10 +64,13 @@ or the name of a snapshot in the account.
   amikad, behind its connect token) is shared public, so its URL has no
   token and SSH's WebSocket reaches it. The box's
   `/home/agent/.amika-shared-ports` records the ports Amika shares, and
-  route sync stops sharing only those no desired service uses: a port the
-  account's members shared themselves is left alone. A port leaves the
-  record when Amika stops sharing it or a share of it fails, so a port a
-  member shares later is never taken for Amika's.
+  route sync stops sharing only those. A port the account's members shared
+  themselves is never changed or unshared, even when a service wants it.
+  The rig user has sudo and can edit the record, so the record is signed
+  with a key made from the Orble API key, and a token port's entry holds a
+  hash of its token, which Orble must still list before Amika unshares it.
+  An edited or replayed record therefore makes Amika unshare less, never a
+  member's port.
   Orble shares public and token ports only for an account that has added
   credit (`orble topup`), and at most 20 per account, so an account holds
   about 10 rigs that serve amikad and Pi Web, or 20 with amikad alone.
