@@ -9,6 +9,7 @@ import {
   stopOrbleSandbox,
 } from "./operations";
 import { orbleShell, readOrbleFile, runOrbleScript } from "./shell";
+import { OrbleSshKeyRequiredError } from "./ssh-keys";
 
 const CONFIG = { apiKey: "orble_test", apiUrl: "https://orble.test" };
 const logger = { info: vi.fn(), warn: vi.fn() };
@@ -280,75 +281,16 @@ describe("createOrbleSandbox", () => {
 });
 
 describe("createOrbleSandbox on an account with no SSH key", () => {
-  it("registers a placeholder key and creates again", async () => {
-    let boxCreates = 0;
-    const calls: Call[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string, init: RequestInit) => {
-        const call = {
-          method: init.method ?? "GET",
-          url,
-          body: init.body ? JSON.parse(String(init.body)) : undefined,
-        };
-        calls.push(call);
-        if (call.method === "POST" && url.endsWith("/boxes")) {
-          boxCreates += 1;
-          if (boxCreates === 1) {
-            return new Response(
-              JSON.stringify({ error: "add an SSH key first: orble keys add" }),
-              { status: 400 },
-            );
-          }
-          return new Response(JSON.stringify({ name: "b", state: "running" }));
-        }
-        if (url.endsWith("/ssh-keys")) {
-          return new Response(
-            JSON.stringify(
-              call.method === "GET"
-                ? []
-                : { ...(call.body as object), fingerprint: "SHA256:x" },
-            ),
-          );
-        }
-        return new Response(JSON.stringify({ exit_code: 0 }));
-      }),
-    );
-    await createOrbleSandbox(ctx, CONFIG, {
-      name: "rig-1",
-      snapshot: "debian-13",
-      services: [],
-    });
-    expect(
-      calls
-        .filter((c) => !c.url.endsWith("/exec"))
-        .map((c) => `${c.method} ${new URL(c.url).pathname}`),
-    ).toEqual([
-      "POST /v1/boxes",
-      "GET /v1/ssh-keys",
-      "POST /v1/ssh-keys",
-      "POST /v1/boxes",
-    ]);
-    expect(calls[2]!.body).toMatchObject({ name: "amika-placeholder" });
-  });
-});
-
-describe("createOrbleSandbox when the placeholder key cannot be added", () => {
-  it("throws the key error, not a left-behind box", async () => {
+  it("says to add a key, and cleans up nothing", async () => {
     const calls: Call[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         calls.push({ method: init.method ?? "GET", url, body: undefined });
-        if (url.endsWith("/boxes")) {
-          return new Response(
-            JSON.stringify({ error: "add an SSH key first" }),
-            { status: 400 },
-          );
-        }
-        return new Response(JSON.stringify({ error: "down" }), {
-          status: 503,
-        });
+        return new Response(
+          JSON.stringify({ error: "add an SSH key first: orble keys add" }),
+          { status: 400 },
+        );
       }),
     );
     const err = await createOrbleSandbox(ctx, CONFIG, {
@@ -356,10 +298,10 @@ describe("createOrbleSandbox when the placeholder key cannot be added", () => {
       snapshot: "debian-13",
       services: [],
     }).catch((e: unknown) => e);
-    expect(err).not.toBeInstanceOf(SandboxLeftBehindError);
-    expect(String(err)).toMatch(/placeholder SSH key/);
-    // No box was made, so none is deleted.
-    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+    expect(err).toBeInstanceOf(OrbleSshKeyRequiredError);
+    expect((err as Error).message).toMatch(/orble keys add/);
+    // One create, no key added, no box to delete.
+    expect(calls.map((c) => c.method)).toEqual(["POST"]);
   });
 });
 
