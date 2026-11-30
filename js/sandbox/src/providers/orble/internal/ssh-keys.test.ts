@@ -65,6 +65,29 @@ describe("ensureOrbleSshKey", () => {
     });
   });
 
+  it("carries on when a racing create added a key first", async () => {
+    let lists = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        if (init.method === "POST") {
+          return new Response(JSON.stringify({ error: "name taken" }), {
+            status: 409,
+          });
+        }
+        lists += 1;
+        return new Response(
+          JSON.stringify(
+            lists === 1
+              ? []
+              : [{ name: "x", public_key: "ssh-ed25519 A", fingerprint: "f" }],
+          ),
+        );
+      }),
+    );
+    await expect(ensureOrbleSshKey(CONFIG)).resolves.toBeUndefined();
+  });
+
   it("leaves an account that has a key alone", async () => {
     const calls = stub([
       { name: "mine", public_key: "ssh-ed25519 AAAA", fingerprint: "SHA256:y" },

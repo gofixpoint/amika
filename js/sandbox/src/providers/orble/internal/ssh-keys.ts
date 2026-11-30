@@ -66,14 +66,21 @@ export async function deleteOrbleSshKey(
 
 /**
  * Register the placeholder key when the account has no key at all. Two
- * creates racing on a new account may both add one; that is harmless.
+ * creates racing on a new account may both add one, which Orble allows
+ * (names may repeat). Should Orble refuse the second, a key is there all
+ * the same, so a failed add is fine once the account has one.
  */
 export async function ensureOrbleSshKey(config: OrbleConfig): Promise<void> {
   if ((await listOrbleSshKeys(config)).length > 0) return;
-  await addOrbleSshKey(config, {
-    name: ORBLE_PLACEHOLDER_KEY_NAME,
-    publicKey: placeholderPublicKey(),
-  });
+  try {
+    await addOrbleSshKey(config, {
+      name: ORBLE_PLACEHOLDER_KEY_NAME,
+      publicKey: placeholderPublicKey(),
+    });
+  } catch (error) {
+    if ((await listOrbleSshKeys(config)).length > 0) return;
+    throw error;
+  }
 }
 
 /** Orble's answer to a create on an account with no SSH key. */
