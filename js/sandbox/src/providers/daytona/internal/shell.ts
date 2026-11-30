@@ -12,7 +12,10 @@
  *   starts outlives it.
  * - **Streaming** uses a process session, whose command id lets its output
  *   be followed while it runs; the exit code is read from the session after.
- * - **Staging** uploads into the login user's home, which `daytona` owns.
+ * - **Staging** uploads into {@link DAYTONA_STAGING_DIR}, owned by whichever
+ *   user the Daytona daemon runs as. Provisioning later restarts the daemon
+ *   as `amika` (sandbox-provisioning's `vm-user.ts`), after which `daytona`'s
+ *   home is no longer writable, so the folder is not under either home.
  */
 import { randomUUID } from "node:crypto";
 import type { SandboxExecResult, StreamCommandHandlers } from "../../provider";
@@ -22,8 +25,8 @@ import type { DaytonaConfig } from "../config";
 import { getDaytonaClient } from "./client";
 import { buildDaytonaCommand, executeCommand } from "./commands";
 
-/** Where staged files go; Daytona's login user owns it. */
-export const DAYTONA_STAGING_DIR = "/home/daytona/.amika-staging";
+/** Where staged files go; the daemon's user owns it, mode 0700. */
+export const DAYTONA_STAGING_DIR = "/var/lib/amika-staging";
 
 export function daytonaShell(
   config: DaytonaConfig,
@@ -37,9 +40,7 @@ export function daytonaShell(
     stagingDir: DAYTONA_STAGING_DIR,
     stage: async (path, content) => {
       const box = await sandbox();
-      // Daytona's upload does not make missing directories.
-      const dir = path.slice(0, path.lastIndexOf("/"));
-      await mkdirAsLoginUser(box, dir);
+      await ownStagingDir(box);
       await box.fs.uploadFile(Buffer.from(content), path);
     },
   };
@@ -49,17 +50,19 @@ type DaytonaSandbox = Awaited<
   ReturnType<ReturnType<typeof getDaytonaClient>["get"]>
 >;
 
-async function mkdirAsLoginUser(
-  box: DaytonaSandbox,
-  dir: string,
-): Promise<void> {
+/**
+ * Make the staging folder, owned by the user the daemon runs as now and
+ * private to it. `install -d` also takes over a folder another user owned.
+ */
+async function ownStagingDir(box: DaytonaSandbox): Promise<void> {
+  const dir = shellQuote(DAYTONA_STAGING_DIR);
   const result: SandboxExecResult = await executeCommand(
     box,
-    `mkdir -p ${shellQuote(dir)}`,
+    `sudo -n install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" ${dir}`,
   );
   if (result.exitCode !== 0) {
     throw new Error(
-      `Could not make ${dir}: ${result.stderr.trim() || result.stdout.trim()}`,
+      `Could not make ${DAYTONA_STAGING_DIR}: ${result.stderr.trim() || result.stdout.trim()}`,
     );
   }
 }

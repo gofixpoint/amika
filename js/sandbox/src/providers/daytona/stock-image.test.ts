@@ -87,11 +87,11 @@ describe("a Daytona sandbox on Daytona's own image", () => {
     expect(fake.current.commands.at(-1)!.command).toMatch(/sudo .*-u amika/);
   });
 
-  it("stages file writes in daytona's home", async () => {
+  it("stages file writes outside either user's home", async () => {
     await daytonaProvider(STOCK)
       .sandboxes.get("sb-1")
       .writeFile("/home/amika/notes.txt", "hi");
-    expect(uploads[0]).toMatch(/^\/home\/daytona\/\.amika-staging\//);
+    expect(uploads[0]).toMatch(/^\/var\/lib\/amika-staging\//);
   });
 
   it("clones over exec rather than Daytona's native clone", () => {
