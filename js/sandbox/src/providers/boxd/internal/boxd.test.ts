@@ -310,6 +310,32 @@ describe("services", () => {
     ]);
   });
 
+  it("points Amika's route back at its port", async () => {
+    routes.push({
+      name: "amika-3000",
+      port: 8080,
+      domain: "amika-3000.rig-1.boxd.sh",
+    });
+    await refreshBoxdUrls(CONFIG, "vm-1", [WEB]);
+    expect(machines.proxies.setPort).toHaveBeenCalledWith("vm-1", 3000, {
+      name: "amika-3000",
+    });
+    expect(routes.find((r) => r.name === "amika-3000")?.port).toBe(3000);
+  });
+
+  it("leaves routes whose names only look like Amika's", async () => {
+    routes.push(
+      { name: "amika-080", port: 80, domain: "amika-080.rig-1.boxd.sh" },
+      { name: "amika-99999", port: 9, domain: "amika-99999.rig-1.boxd.sh" },
+    );
+    await syncBoxdRoutes(CONFIG, "vm-1", []);
+    expect(routes.map((r) => r.name).sort()).toEqual([
+      "amika-080",
+      "amika-99999",
+      null,
+    ]);
+  });
+
   it("refuses a service a route cannot carry", async () => {
     await expect(
       refreshBoxdUrls(CONFIG, "vm-1", [{ ...WEB, protocol: "udp" as const }]),

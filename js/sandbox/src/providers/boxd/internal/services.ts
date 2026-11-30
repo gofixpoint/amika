@@ -11,11 +11,15 @@
  * - **Ownership by name.** A route has no labels, so the `amika-` prefix
  *   marks the routes Amika made. Route sync deletes only those on ports no
  *   desired service uses, and leaves routes the boxd org's members made.
+ *   A refresh only makes routes, so one racing a revoke with the old
+ *   service set can make the revoked port's route again; the next sync
+ *   deletes it. Runtime has the same race.
  * - **The default route is closed.** Every machine also has a default
  *   route (`https://<machine>.<zone>`). Left in its `auto` mode it follows
  *   whatever the machine listens on among common ports (80, 3000, 8080,
  *   ...), which would publish a dev server nobody asked to serve. Create,
  *   refresh, and sync pin it to {@link CLOSED_PORT}, where nothing listens.
+ *   The pin outlives a stop and start (checked live).
  * - **Bot protection** stays as the boxd org sets it. Named routes are not
  *   held to its browser check (checked live), so the CLI's SSH WebSocket and
  *   the server's status check pass.
@@ -144,8 +148,9 @@ async function ensureRoutes(
 
 /** The port in an Amika route's name, or null for any other route. */
 function amikaRoutePort(name: string | null): number | null {
-  const match = name?.match(/^amika-(\d{1,5})$/);
-  return match ? Number(match[1]) : null;
+  const match = name?.match(/^amika-([1-9]\d{0,4})$/);
+  const port = match ? Number(match[1]) : null;
+  return port !== null && port <= 65535 ? port : null;
 }
 
 /** Pin the default route where nothing listens, out of `auto` mode. */
