@@ -162,6 +162,11 @@ export function buildGitSetPlainRemoteCmd(url: string): string {
   return `git remote set-url origin ${shellQuote(url)}`;
 }
 
+// The fetch below does not fetch submodule commits, so a checkout that also
+// moves submodules (`submodule.recurse=true` in the repo config) fails on a
+// commit it does not have. The submodule update after the checkout fetches it.
+const CHECKOUT_WITHOUT_SUBMODULES = "git -c submodule.recurse=false checkout";
+
 /**
  * Build a shell script that refreshes an already-cloned repository in place
  * (the fast path where the repo is baked into the booted snapshot). Re-points
@@ -190,7 +195,7 @@ export function buildRefreshClonedRepoScript(
     '  def="${def#origin/}"',
     "fi",
     'if [ -z "$def" ]; then echo "could not resolve origin default branch" >&2; exit 1; fi',
-    'git checkout -f -B "$def" "origin/$def" --',
+    `${CHECKOUT_WITHOUT_SUBMODULES} -f -B "$def" "origin/$def" --`,
   ].join("\n");
 
   let checkout: string;
@@ -198,7 +203,7 @@ export function buildRefreshClonedRepoScript(
     assertValidGitRef(branch);
     checkout = [
       `if git show-ref --verify --quiet ${shellQuote(`refs/remotes/origin/${branch}`)}; then`,
-      `  git checkout -f -B ${shellQuote(branch)} ${shellQuote(`origin/${branch}`)} --`,
+      `  ${CHECKOUT_WITHOUT_SUBMODULES} -f -B ${shellQuote(branch)} ${shellQuote(`origin/${branch}`)} --`,
       "else",
       checkoutDefaultBranch.replace(/^/gm, "  "),
       `  ${buildGitCheckoutNewBranchCmd(branch)}`,
