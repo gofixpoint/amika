@@ -67,6 +67,14 @@ describe("buildRefreshClonedRepoScript", () => {
     );
   });
 
+  it("does not fetch submodule commits pinned by branches it does not check out", () => {
+    const script = buildRefreshClonedRepoScript(url, "main");
+
+    expect(script).toContain(
+      "git fetch --prune --no-recurse-submodules origin",
+    );
+  });
+
   it("recurses on the default-branch path too", () => {
     const script = buildRefreshClonedRepoScript(url);
 

@@ -212,7 +212,11 @@ export function buildRefreshClonedRepoScript(
     "set -e",
     `git remote set-url origin ${quotedUrl} 2>/dev/null || git remote add origin ${quotedUrl}`,
     "git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'",
-    "git fetch --prune origin",
+    // A plain fetch also fetches submodule commits that any fetched branch
+    // pins, and exits non-zero when one of them is missing upstream. One stale
+    // branch would then block the checkout of every branch. The submodule
+    // update below fetches only what the checked-out commit pins.
+    "git fetch --prune --no-recurse-submodules origin",
     checkout,
     ...(recurseSubmodules
       ? [
