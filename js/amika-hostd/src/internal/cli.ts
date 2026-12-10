@@ -1034,7 +1034,8 @@ function hasSettings(config: HostdConfig): boolean {
  * What lets `up` start a tunnel host without an API key: its enrolment
  * record and its attachment credential, both kept from the last `up` that
  * had a key. `undefined` whenever registration is due instead: a key is
- * available, the host listens, or it was never enrolled.
+ * available, the host listens, it was never enrolled, or it has no secret
+ * key, which setup supplies.
  *
  * Nothing new is trusted to the host for this. The credential is the one
  * the daemon dials with anyway, and the gateway still checks it with
@@ -1046,7 +1047,11 @@ function storedTunnelStart(
   config: HostdConfig,
   deps: CliDeps,
 ): { attachmentCredential: string } | undefined {
-  if (config.apiKey !== undefined || config.transport !== "tunnel") {
+  if (
+    config.apiKey !== undefined ||
+    config.transport !== "tunnel" ||
+    config.secretKey === undefined
+  ) {
     return undefined;
   }
   if (readTunnelEnrolment(enrolmentFileFor(config, deps)) === undefined) {

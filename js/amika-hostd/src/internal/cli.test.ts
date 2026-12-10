@@ -1251,6 +1251,20 @@ describe("starting an enrolled tunnel host without an API key", () => {
     expect(h.deps.startInBackground).not.toHaveBeenCalled();
   });
 
+  // Setup supplies the secret key, so a host without one goes the way of
+  // an unset-up host rather than failing on the secret key alone.
+  it("still needs a key when the secret key is gone", async () => {
+    const h = storedHost();
+    const { AMIKA_HOSTD_SECRET_KEY: _secret, ...env } = h.deps.env;
+
+    expect(await runCli(["up"], { ...h.deps, env })).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(
+      /^amika-hostd: Missing required configuration:\n.*API key/,
+    );
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
   it("registers and enrols as before when a key is set", async () => {
     const h = storedHost();
     h.deps.registerHost.mockResolvedValue({ host: TUNNEL_HOST, created: true });
