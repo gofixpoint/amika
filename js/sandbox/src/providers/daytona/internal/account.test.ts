@@ -92,6 +92,7 @@ describe("listDaytonaAccountSizes", () => {
       undefined,
       undefined,
       undefined,
+      undefined,
       expect.objectContaining({ timeout: expect.any(Number) }),
     );
     expect(organizationsApi.listAvailableRegions).toHaveBeenCalledWith(

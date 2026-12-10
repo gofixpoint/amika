@@ -119,6 +119,7 @@ async function listSnapshots(config: DaytonaConfig): Promise<SnapshotDto[]> {
       undefined,
       undefined,
       undefined,
+      undefined,
       { timeout: SIZES_TIMEOUT_MS },
     );
     all.push(...data.items);

@@ -30,7 +30,6 @@ minimumReleaseAgeExclude:
 overrides:
   "@bufbuild/protobuf": "2.13.0"
   "@grpc/grpc-js": "1.14.5"
-  "@opentelemetry/instrumentation-http": "0.222.0"
   axios: "1.20.0"
   brace-expansion@1: "1.1.21"
   brace-expansion@5: "5.0.12"
@@ -46,7 +45,9 @@ overrides:
   protobufjs: "7.6.6"
   shell-quote: "1.11.0"
   source-map-js: "1.2.2"
-  tar: "7.5.24"
+  # e2b still asks for tar ^7, but the advisories against 7.x are fixed only
+  # in 8. e2b calls only `await create({ file, ... })`, which 8 keeps.
+  tar: "8.1.1"
   undici: "7.30.2"
   # e2b takes undici 8 through an `undici8` npm alias, which the `undici` key
   # does not match.
