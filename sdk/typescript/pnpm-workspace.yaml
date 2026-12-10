@@ -12,3 +12,5 @@ overrides:
   postcss: 8.5.23
   source-map-js: 1.2.2
   vite: 7.3.7
+  cross-spawn: 7.1.2
+  minimatch@11: 11.0.10
