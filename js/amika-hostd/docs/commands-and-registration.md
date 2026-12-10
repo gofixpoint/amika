@@ -213,8 +213,8 @@ with an API key sends them.
 
 Nothing new is trusted to the host for this: the attachment credential is
 the one the daemon dials with anyway. The gateway checks it with Amika on
-attach and again as each lease runs down, so a deleted host or a rotated
-credential is refused and loses its route. A refused dial fails `up`, as it
+attach and again as each lease runs down, so a deleted host, a rotated
+credential, or a disabled owning end-user is refused and loses its route. A refused dial fails `up`, as it
 does after a registration.
 
 With an API key set, `up` registers and enrols as described above. A

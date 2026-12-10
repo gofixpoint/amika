@@ -274,8 +274,9 @@ the credential both present, `up` skips registration and enrolment and
 dials with what it has (see
 [Starting an enrolled tunnel host without an API key](commands-and-registration.md#starting-an-enrolled-tunnel-host-without-an-api-key)).
 That is safe because the credential, not the API key, is what the gateway
-checks, on attach and on every lease renewal: a deleted host or a rotated
-credential is refused and loses its route either way.
+checks, on attach and on every lease renewal: a deleted host, a rotated
+credential, or a disabled owning end-user is refused and loses its route
+either way.
 
 ## Serving
 

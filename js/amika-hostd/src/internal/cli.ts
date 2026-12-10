@@ -1038,8 +1038,9 @@ function hasSettings(config: HostdConfig): boolean {
  *
  * Nothing new is trusted to the host for this. The credential is the one
  * the daemon dials with anyway, and the gateway still checks it with
- * Amika, so a deleted host or a rotated credential is refused there. The
- * credential is read from the store the config chose, and only that one.
+ * Amika, so a deleted host, a rotated credential, or a disabled owning
+ * end-user is refused there. The credential is read from the store the
+ * config chose, and only that one.
  */
 function storedTunnelStart(
   config: HostdConfig,
