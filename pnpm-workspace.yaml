@@ -34,16 +34,21 @@ overrides:
   axios: "1.20.0"
   brace-expansion@1: "1.1.21"
   brace-expansion@5: "5.0.12"
+  cross-spawn: "7.1.2"
   esbuild: "0.28.1"
   follow-redirects: "1.16.3"
-  # 13.0.7 backports the GHSA-3g3m-2fjr-6pw4 fix, which the advisory lists
-  # only for 14.0.2.
-  glob@13: "13.0.7"
+  # GHSA-qxr8-q827-836c and GHSA-c6wh-w8c3-cv3g are fixed only in 14.0.6.
+  # 14 keeps 13's API; it moves to minimatch 11, pinned below.
+  glob@13: "14.0.6"
   hono: "4.13.18"
   js-yaml: "4.3.2"
+  minimatch@11: "11.0.10"
+  protobufjs: "7.6.6"
   shell-quote: "1.11.0"
   source-map-js: "1.2.2"
+  tar: "7.5.24"
   undici: "7.30.2"
   # e2b takes undici 8 through an `undici8` npm alias, which the `undici` key
   # does not match.
   undici8: "npm:undici@8.12.4"
+  ws: "8.23.1"
