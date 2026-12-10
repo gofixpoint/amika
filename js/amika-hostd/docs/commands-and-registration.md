@@ -190,3 +190,34 @@ start while it names a live daemon. The daemon sets `process.title` to
 treated as stale, since the pidfile outlives reboots and pids are reused. An
 empty `--host` is rejected, since it would bind every interface. Stop a
 background daemon with `amika-hostd down`.
+
+### Starting an enrolled tunnel host without an API key
+
+A tunnel host that has registered and enrolled once can start again after a
+reboot or a crash with no API key. This matters where the person running
+the host has only short-lived credentials, such as end-users whose tokens
+expire within 24 hours: hostd never stores such a token, so without this a
+rebooted machine stays offline until someone supplies a fresh one.
+
+When no API key is set (`AMIKA_API_KEY`, `AMIKA_HOSTD_API_KEY` or the secret
+store) and the config says `transport = "tunnel"`, `up` looks for what the
+last enrolment left: `tunnel-enrolment.json` beside the config, and the
+attachment credential in the configured secret store (read from that store
+only). With both, it skips registration and enrolment, runs the same local
+steps as always (runtime checks, the installs the daemon uses), and starts
+the daemon with the same IPC handover of the secret key and attachment
+credential. It does not run interactive setup, even at a terminal. It
+prints that the host started from its stored enrolment, and that config
+changes (sizes, runtimes, transport) were not sent to Amika; the next `up`
+with an API key sends them.
+
+Nothing new is trusted to the host for this: the attachment credential is
+the one the daemon dials with anyway. The gateway checks it with Amika on
+attach and again as each lease runs down, so a deleted host or a rotated
+credential is refused and loses its route. A refused dial fails `up`, as it
+does after a registration.
+
+With an API key set, `up` registers and enrols as described above. A
+listening host, and a tunnel host with no enrolment record or no attachment
+credential, still need a key, and fail with the same
+`Missing required configuration` error as before.

@@ -365,7 +365,12 @@ export async function runCli(
         // Check first so a second `up` fails without calling Amika.
         ensureNotRunning(daemonPaths(deps.env).pidFile, deps.isRunning);
         let filled = withSecrets(resolved, deps);
+        // An enrolled tunnel host with no API key starts from what it
+        // stored, so a reboot does not leave it offline until someone
+        // supplies a key. It is set up, so setup is not run for it.
+        const stored = storedTunnelStart(filled.config, deps);
         if (
+          stored === undefined &&
           (!hasSettings(filled.config) || filled.strayFileSecret) &&
           deps.prompt &&
           deps.promptSecret
@@ -375,10 +380,13 @@ export async function runCli(
           if (code !== 0) return code;
           filled = withSecrets(resolve(), deps);
         }
-        const config = requireSettings(
-          placedSecrets(filled, deps),
-          REGISTRATION_SETTINGS,
-        );
+        const placed = placedSecrets(filled, deps);
+        const registering =
+          stored === undefined
+            ? requireSettings(placed, REGISTRATION_SETTINGS)
+            : undefined;
+        const config: HostdConfigWith<"secretKey"> =
+          registering ?? requireSettings(placed, ["secretKey"]);
         // Before registering, so Amika never hears of a runtime this
         // machine cannot run.
         checkRuntimesSupported(config.runtimes, platformOf(deps).runtimes());
@@ -398,8 +406,10 @@ export async function runCli(
         if (on.smol) warnUncachedSizes(config, deps);
         // Alongside registration, so a slow smolvm never delays it.
         const checkedSmolvm = on.smol ? warnOldSmolvm(deps) : undefined;
-        const host = await register(config, deps);
-        if (config.transport === "tunnel") await enrol(config, host, deps);
+        const host = registering && (await register(registering, deps));
+        if (registering && host && config.transport === "tunnel") {
+          await enrol(registering, host, deps);
+        }
         await checkedSmolvm;
         // Read before the daemon starts, which records each image it pulls.
         const pending = on.smol
@@ -415,7 +425,11 @@ export async function runCli(
         const finish = (port: number | undefined) => {
           announcePrepull(pending, deps, { foreground: parsed.fg });
           announceLumeBuild(unbuilt, deps, { foreground: parsed.fg });
-          return completeRegistration(config, host, port, deps);
+          if (registering && host) {
+            return completeRegistration(registering, host, port, deps);
+          }
+          announceStoredStart(deps);
+          return Promise.resolve(true);
         };
         if (parsed.fg) {
           await serveInForeground(config, deps, {
@@ -424,7 +438,12 @@ export async function runCli(
           });
           break;
         }
-        const port = await startBackground(parsed.flags, config, deps);
+        const port = await startBackground(
+          parsed.flags,
+          config,
+          deps,
+          stored?.attachmentCredential,
+        );
         try {
           return (await finish(port)) ? 0 : 1;
         } catch (error) {
@@ -1009,6 +1028,53 @@ function placedSecrets(
 
 function hasSettings(config: HostdConfig): boolean {
   return REGISTRATION_SETTINGS.every((key) => config[key] !== undefined);
+}
+
+/**
+ * What lets `up` start a tunnel host without an API key: its enrolment
+ * record and its attachment credential, both kept from the last `up` that
+ * had a key. `undefined` whenever registration is due instead: a key is
+ * available, the host listens, or it was never enrolled.
+ *
+ * Nothing new is trusted to the host for this. The credential is the one
+ * the daemon dials with anyway, and the gateway still checks it with
+ * Amika, so a deleted host or a rotated credential is refused there. The
+ * credential is read from the store the config chose, and only that one.
+ */
+function storedTunnelStart(
+  config: HostdConfig,
+  deps: CliDeps,
+): { attachmentCredential: string } | undefined {
+  if (config.apiKey !== undefined || config.transport !== "tunnel") {
+    return undefined;
+  }
+  if (readTunnelEnrolment(enrolmentFileFor(config, deps)) === undefined) {
+    return undefined;
+  }
+  const attachmentCredential = secretsFor(
+    config,
+    deps,
+  ).attachmentCredential.get();
+  if (
+    attachmentCredential === undefined ||
+    attachmentCredential.trim() === ""
+  ) {
+    return undefined;
+  }
+  return { attachmentCredential };
+}
+
+/**
+ * Say that `up` started from the stored enrolment, and what that skipped:
+ * nothing reached Amika, so config changes wait for an `up` with a key.
+ */
+function announceStoredStart(deps: CliDeps): void {
+  deps.out(
+    "No Amika API key, so this host started from its stored tunnel enrolment without contacting Amika.",
+  );
+  deps.out(
+    "Config changes (sizes, runtimes, transport) were not sent to Amika; the next `amika-hostd up` with an API key sends them.",
+  );
 }
 
 /**
@@ -1772,6 +1838,8 @@ async function startBackground(
   flags: HostdFlags,
   config: HostdConfigWith<"secretKey">,
   deps: CliDeps,
+  /** The attachment credential, when `up` has already read it. */
+  attachmentCredential?: string,
 ) {
   const paths = daemonPaths(deps.env);
   const forwarded = [
@@ -1789,10 +1857,11 @@ async function startBackground(
       // handed over with the secret key.
       attachmentCredential:
         config.transport === "tunnel"
-          ? (deps.openSecrets ?? openSecretStore)(
+          ? (attachmentCredential ??
+            (deps.openSecrets ?? openSecretStore)(
               config.secretStore,
               deps.env,
-            ).attachmentCredential.get()
+            ).attachmentCredential.get())
           : undefined,
     },
   );

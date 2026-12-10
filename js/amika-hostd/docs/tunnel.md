@@ -269,6 +269,14 @@ secret key Amika has already taken.
 The control plane enrols only for a person, so the API key must be a
 user-scoped one; an organization-scoped key is refused with `403`.
 
+Once enrolled, a host can start again with no API key: with the record and
+the credential both present, `up` skips registration and enrolment and
+dials with what it has (see
+[Starting an enrolled tunnel host without an API key](commands-and-registration.md#starting-an-enrolled-tunnel-host-without-an-api-key)).
+That is safe because the credential, not the API key, is what the gateway
+checks, on attach and on every lease renewal: a deleted host or a rotated
+credential is refused and loses its route either way.
+
 ## Serving
 
 `serve` and `up` start a tunnel instead of a listener when the transport
