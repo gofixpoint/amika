@@ -63,7 +63,26 @@ describe("buildRefreshClonedRepoScript", () => {
     // The submodule commits a superproject pins are a property of the checked
     // out tree, so updating before the checkout would sync against the old one.
     expect(script.indexOf("git submodule update")).toBeGreaterThan(
-      script.indexOf("git checkout -f -B 'main'"),
+      script.indexOf("checkout -f -B 'main'"),
+    );
+  });
+
+  it("does not fetch submodule commits pinned by branches it does not check out", () => {
+    const script = buildRefreshClonedRepoScript(url, "main");
+
+    expect(script).toContain(
+      "git fetch --prune --no-recurse-submodules origin",
+    );
+  });
+
+  it("does not move submodules during the checkout", () => {
+    const script = buildRefreshClonedRepoScript(url, "main");
+
+    expect(script).toContain(
+      "git -c submodule.recurse=false checkout -f -B 'main'",
+    );
+    expect(buildRefreshClonedRepoScript(url)).toContain(
+      'git -c submodule.recurse=false checkout -f -B "$def"',
     );
   });
 
@@ -77,7 +96,7 @@ describe("buildRefreshClonedRepoScript", () => {
     const script = buildRefreshClonedRepoScript(url, "main", false);
 
     expect(script).not.toContain("git submodule");
-    expect(script).toContain("git checkout -f -B 'main'");
+    expect(script).toContain("checkout -f -B 'main'");
   });
 });
 
