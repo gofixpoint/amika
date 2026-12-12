@@ -198,10 +198,13 @@ chosen by `secret_store` in the TOML file or `AMIKA_HOSTD_SECRET_STORE`:
   from the search too, so setup also asks before generating a new secret key
   when config.toml has the `secret_store = "keychain"` setup wrote but the
   keychain shows no secret key, and changes nothing on "no". Any other
-  failure is an error quoting secret-tool's stderr; a session bus with no
-  keyring daemon on it, as over SSH to a server, says to choose files rather
-  than to unlock anything. On a machine where amika-hostd supports no
-  keychain (Linux with no desktop or user session, so no
+  failure is an error quoting secret-tool's stderr. A secret-tool that does
+  not answer within 60 seconds (`KEYCHAIN_TIMEOUT_MS`) may be waiting on
+  an unlock prompt the operator has not seen, which can open behind the
+  terminal (as a separate window under WSL), so its error says so. A
+  session bus with no keyring daemon on it, as over SSH to a server, says
+  to choose files rather than to unlock anything. On a machine where
+  amika-hostd supports no keychain (Linux with no desktop or user session, so no
   `DBUS_SESSION_BUS_ADDRESS`), every command that needs a secret refuses,
   naming `secret_store = "file"`; it never falls back to a file on its own.
   A bus GLib could find without that variable (under `sudo -u`, say) is not

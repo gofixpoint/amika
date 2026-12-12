@@ -189,9 +189,14 @@ Pipe the file straight into setup:
 
     amika-hostd setup --non-interactive --hostname <name> <runtimes> < <dir>/api-key
 
-Delete the directory once setup succeeds, or when you stop trying:
+If that run fails for a reason other than the key itself, keep \`<dir>\`,
+fix the cause, and pipe the same file in again rather than making another
+key. Delete the directory once setup succeeds, or when you stop trying:
 
     rm -rf <dir>
+
+If you stop before setup succeeds, tell the operator the key you made may
+be unused, so they can delete it at \`/settings/api-keys\`.
 
 Never \`cat\`, open, copy, or otherwise read that file yourself; only
 redirect it into \`amika-hostd setup\`.
@@ -209,9 +214,11 @@ If setup says:
   keep the secrets in files only they can read instead. If they agree, run
   setup again with \`AMIKA_HOSTD_SECRET_STORE=file\` before the command;
   setup records the choice in the config.
-- **it cannot read the keychain, or "No secret key found"**: the keychain
-  may be locked. Ask the operator to unlock it, then run setup again. Do not
-  work around it: replacing a secret key Amika already has locks Amika out.
+- **it cannot read the keychain, "No secret key found", or "secret-tool did
+  not answer"**: the keychain may be locked, and its unlock prompt may be
+  waiting on the operator's screen, possibly behind other windows. Ask the
+  operator to unlock it, then run setup again. Do not work around it:
+  replacing a secret key Amika already has locks Amika out.
 
 Setup never changes an existing secret key here. Only the operator should,
 by running \`amika-hostd setup\` in a terminal and choosing to regenerate it.
