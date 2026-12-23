@@ -21,7 +21,7 @@
     "@amika/service-auth": "workspace:*",
     "@amika/tunnel-protocol": "workspace:*",
     "@hono/node-server": "2.1.7",
-    "hono": "4.13.18",
+    "hono": "4.13.27",
     "smol-toml": "1.9.0",
     "smolmachines": "1.22.2",
     "ws": "8.23.1",
@@ -38,7 +38,7 @@
     "tsx": "4.21.0",
     "typescript": "^5",
     "typescript-eslint": "^8.74.0",
-    "vite": "7.3.7",
+    "vite": "7.3.8",
     "vitest": "4.1.12"
   }
 }
