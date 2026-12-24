@@ -117,6 +117,7 @@ var (
 	wslResolveTarget   = wslbridge.ResolveTarget
 	wslEditorExe       = wslbridge.EditorExe
 	wslLaunchWindows   = wslbridge.LaunchDetached
+	wslOpenURL         = wslbridge.OpenURL
 	mirrorSSHToWindows = ssh.MirrorToWindows
 )
 
@@ -204,7 +205,7 @@ func resolveDesktopApp(paths basedir.Paths) (basedir.Paths, func(url string) err
 	if err != nil {
 		return nil, nil, err
 	}
-	return basedir.New(windowsTarget.Home), func(url string) error { return wslLaunchWindows(url) }, nil
+	return basedir.New(windowsTarget.Home), wslOpenURL, nil
 }
 
 // openSandboxInClaudeTarget registers a prepared SSH target in Claude Desktop.
