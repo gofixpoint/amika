@@ -38,6 +38,46 @@ export class SandboxProviderUnsupportedError extends Error {
 }
 
 /**
+ * Raised by a create that failed after the provider may have made the
+ * sandbox, when the create could not make sure it is gone: its clean-up
+ * delete failed, or the provider could not yet say. `providerSandboxId`
+ * names that sandbox, so the caller can keep the id and delete it later
+ * instead of leaving it running in the account. `cause` is the create's
+ * own error, whose message this one repeats.
+ */
+export class SandboxLeftBehindError extends Error {
+  readonly providerSandboxId: string;
+  constructor(providerSandboxId: string, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "SandboxLeftBehindError";
+    this.providerSandboxId = providerSandboxId;
+  }
+}
+
+/**
+ * The provider id a failed create left behind
+ * ({@link SandboxLeftBehindError}), found anywhere on `error`'s `cause`
+ * chain, as wrappers such as step context keep the original as the cause.
+ * Null when there is none.
+ */
+export function leftBehindSandboxId(error: unknown): string | null {
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 10; depth++) {
+    if (
+      current instanceof SandboxLeftBehindError ||
+      (current instanceof Error &&
+        current.name === "SandboxLeftBehindError" &&
+        typeof (current as { providerSandboxId?: unknown })
+          .providerSandboxId === "string")
+    ) {
+      return (current as SandboxLeftBehindError).providerSandboxId;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+/**
  * Raised when a capped file read finds more than its `maxBytes`. The read
  * stops at the cap, so a huge file, or a device like `/dev/zero` that never
  * ends, costs at most `maxBytes + 1` bytes of memory.
@@ -543,13 +583,53 @@ export interface DockerRegistryCapability {
   deleteRegistry(registryId: string): Promise<void>;
 }
 
+/** One size a new sandbox may have with the credentials in use. */
+export interface AccountSize extends SandboxResources {
+  /**
+   * The provider image that boots a sandbox of this size, where the image
+   * fixes the size (Daytona: a create from a snapshot cannot set
+   * resources). Absent where a create sets the size itself.
+   */
+  image?: string;
+  /**
+   * Who made `image`: the provider, which publishes it to every account,
+   * or the account itself. Absent when there is no `image`.
+   */
+  imageOwner?: "provider" | "account";
+}
+
+/** A region the credentials in use may create sandboxes in. */
+export interface AccountRegion {
+  /** What a create names to land in this region. */
+  id: string;
+  /** The provider's name for it. */
+  name: string;
+}
+
+/** Where a new sandbox may go with the credentials in use. */
+export interface AccountRegions {
+  regions: AccountRegion[];
+  /**
+   * The id of the region to use when the caller names none, one of
+   * `regions`. Null when there are none.
+   */
+  defaultRegion: string | null;
+}
+
 /** What the credentials in use may do at the provider's account level. */
 export interface AccountCapability {
   /**
    * The sizes a new sandbox may have with these credentials, the size a
-   * create naming none gets first. Never empty.
+   * create naming none gets first. Empty only when the account can boot
+   * nothing, for example a Daytona org with no usable snapshot of its
+   * sandbox class.
    */
-  listSizes(): Promise<SandboxResources[]>;
+  listSizes(): Promise<AccountSize[]>;
+  /**
+   * The regions a new sandbox may be created in with these credentials.
+   * Absent for a provider whose creates take no region.
+   */
+  listRegions?(): Promise<AccountRegions>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,9 +1101,15 @@ export interface AccountNamespace {
   /**
    * The sizes a new sandbox may have with these credentials, as the
    * provider reports them now. The first is the size a create naming none
-   * gets. Never empty.
+   * gets. Empty only when the account can boot nothing.
    */
-  sizes(): Promise<readonly SandboxResources[]>;
+  sizes(): Promise<readonly AccountSize[]>;
+  /**
+   * The regions a new sandbox may be created in with these credentials, as
+   * the provider reports them now. Null for a provider whose creates take no
+   * region.
+   */
+  regions(): Promise<AccountRegions | null>;
 }
 
 /**

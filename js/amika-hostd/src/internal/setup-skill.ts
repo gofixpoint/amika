@@ -136,6 +136,8 @@ Setup needs the operator's Amika API key the first time, and stores it. If
 environment, setup and \`up\` use it and nothing needs passing, but it is
 not stored, so keep it set for \`up\` and \`register-url\`. If setup stored a
 key on an earlier run, it keeps that one, and nothing needs passing either.
+Once a tunnelled host has run \`amika-hostd up\` with a key, later
+\`amika-hostd up\` runs start it from its stored enrolment without one.
 
 So first run setup with nothing on its input:
 

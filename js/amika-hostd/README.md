@@ -82,6 +82,11 @@ This registers the host with Amika, enrols it with Amika's gateway, starts the
 daemon connected to that gateway, and starts smolvm alongside it. Amika assigns
 the host's address; there is no URL to give it.
 
+Once a host has been enrolled, `up` no longer needs the API key: after a
+reboot or a crash, `amika-hostd up` with no key starts the daemon from the
+stored enrolment without contacting Amika. Config changes reach Amika on the
+next `up` with a key. A host that listens on a port always needs one.
+
 To expose a port yourself instead, see
 [Listening on a port](#listening-on-a-port).
 

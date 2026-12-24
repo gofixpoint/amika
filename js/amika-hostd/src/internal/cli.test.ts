@@ -1136,6 +1136,159 @@ describe("a tunnel daemon", () => {
   });
 });
 
+describe("starting an enrolled tunnel host without an API key", () => {
+  // After a reboot, an end-user's app may have no token to hand hostd, and
+  // hostd keeps none of its own: an enrolled host must start from what the
+  // last `up` with a key stored.
+  const CREDENTIAL = "amkht_b3JnXzE.s3cret";
+  const { AMIKA_API_KEY: _apiKey, ...NO_KEY } = ENV;
+
+  /**
+   * A host whose config, at a real path, says `transport`, with the
+   * enrolment record beside it when `enrolled`, and the credential in the
+   * store when `credential`. No API key anywhere.
+   */
+  function storedHost({
+    transport = "tunnel",
+    enrolled = true,
+    credential = true,
+  }: {
+    transport?: "tunnel" | "listen";
+    enrolled?: boolean;
+    credential?: boolean;
+  } = {}) {
+    const dir = mkdtempSync(path.join(tmpdir(), "amika-hostd-"));
+    const h = harness({ ...NO_KEY, AMIKA_HOSTD_TRANSPORT: transport });
+    h.deps.loadConfigFile.mockReturnValue({
+      path: path.join(dir, "config.toml"),
+      contents: `transport = "${transport}"`,
+    });
+    if (enrolled) {
+      writeFileSync(
+        path.join(dir, "tunnel-enrolment.json"),
+        JSON.stringify({
+          host_id: "host_1",
+          generation: 2,
+          gateway_url: "wss://gateway.example/v2/host-tunnel",
+        }),
+      );
+    }
+    if (credential) h.deps.attachmentCredential.value = CREDENTIAL;
+    h.deps.startInBackground.mockResolvedValue({ pid: 77 } as never);
+    const enrol = vi.fn();
+    return { ...h, deps: { ...h.deps, enrol, write: vi.fn() }, enrol };
+  }
+
+  it("starts the daemon without calling Amika", async () => {
+    const h = storedHost();
+
+    expect(await runCli(["up"], h.deps)).toBe(0);
+
+    expect(h.deps.registerHost).not.toHaveBeenCalled();
+    expect(h.deps.setHostReport).not.toHaveBeenCalled();
+    expect(h.deps.setHostTransport).not.toHaveBeenCalled();
+    expect(h.enrol).not.toHaveBeenCalled();
+    // The same handover as any `up`: secrets over IPC, none in the env.
+    const background = h.deps.startInBackground.mock.calls as unknown as Array<
+      [string[], unknown, { env: NodeJS.ProcessEnv } & Record<string, unknown>]
+    >;
+    expect(background[0]![2]).toMatchObject({
+      secretKey: SECRET,
+      attachmentCredential: CREDENTIAL,
+    });
+    expect(background[0]![2].env).not.toHaveProperty("AMIKA_HOSTD_SECRET_KEY");
+    expect(h.out).toContain(
+      "No Amika API key, so this host started from its stored tunnel enrolment without contacting Amika.",
+    );
+    expect(h.out).toContain(
+      "Config changes (sizes, runtimes, transport) were not sent to Amika; the next `amika-hostd up` with an API key sends them.",
+    );
+  });
+
+  it("does not run setup at a terminal", async () => {
+    const h = storedHost();
+    const prompt = vi.fn(async () => undefined);
+    const promptSecret = vi.fn(async () => undefined);
+
+    expect(await runCli(["up"], { ...h.deps, prompt, promptSecret })).toBe(0);
+
+    expect(prompt).not.toHaveBeenCalled();
+    expect(promptSecret).not.toHaveBeenCalled();
+    expect(h.out).not.toContain(
+      "amika-hostd is not set up yet, so running setup first.",
+    );
+    expect(h.deps.startInBackground).toHaveBeenCalledTimes(1);
+  });
+
+  it("still needs a key for a listening host", async () => {
+    const h = storedHost({ transport: "listen" });
+
+    expect(await runCli(["up"], h.deps)).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(
+      /^amika-hostd: Missing required configuration:\n.*API key/,
+    );
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  it("still needs a key for a host never enrolled", async () => {
+    const h = storedHost({ enrolled: false });
+
+    expect(await runCli(["up"], h.deps)).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(
+      /^amika-hostd: Missing required configuration:\n.*API key/,
+    );
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  it("still needs a key when the credential is gone", async () => {
+    const h = storedHost({ credential: false });
+
+    expect(await runCli(["up"], h.deps)).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(/API key/);
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  // Setup supplies the secret key, so a host without one goes the way of
+  // an unset-up host rather than failing on the secret key alone.
+  it("still needs a key when the secret key is gone", async () => {
+    const h = storedHost();
+    const { AMIKA_HOSTD_SECRET_KEY: _secret, ...env } = h.deps.env;
+
+    expect(await runCli(["up"], { ...h.deps, env })).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(
+      /^amika-hostd: Missing required configuration:\n.*API key/,
+    );
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  it("registers and enrols as before when a key is set", async () => {
+    const h = storedHost();
+    h.deps.registerHost.mockResolvedValue({ host: TUNNEL_HOST, created: true });
+    h.enrol.mockResolvedValue({
+      credential: CREDENTIAL,
+      generation: 2,
+      gateway_url: "wss://gateway.example/v2/host-tunnel",
+      transport_mode: "tunnel" as const,
+    });
+    const deps = {
+      ...h.deps,
+      env: { ...h.deps.env, AMIKA_API_KEY: "api-key" },
+    };
+
+    expect(await runCli(["up"], deps)).toBe(0);
+
+    expect(h.deps.registerHost).toHaveBeenCalledTimes(1);
+    expect(h.enrol).toHaveBeenCalledTimes(1);
+    expect(h.out.some((line) => line.includes("stored tunnel enrolment"))).toBe(
+      false,
+    );
+  });
+});
+
 describe("managing smolvm", () => {
   it("`up --fg` starts smolvm before serving and stops it after", async () => {
     const { deps, server, release, smolvm } = harness({

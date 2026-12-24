@@ -137,6 +137,7 @@ export function makeAccountNamespace(
 ): AccountNamespace {
   return {
     sizes: () => account.listSizes(),
+    regions: async () => (account.listRegions ? account.listRegions() : null),
   };
 }
 

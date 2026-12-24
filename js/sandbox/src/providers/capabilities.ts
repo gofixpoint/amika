@@ -20,6 +20,10 @@ import { e2bCapabilities } from "./e2b/capabilities";
 import { freestyleCapabilities } from "./freestyle/capabilities";
 import { vercelCapabilities } from "./vercel/capabilities";
 import { instaboxCapabilities } from "./instabox/capabilities";
+import { boxdCapabilities } from "./boxd/capabilities";
+import { orbleCapabilities } from "./orble/capabilities";
+import { runtimeCapabilities } from "./runtime/capabilities";
+import { boatCapabilities } from "./boat/capabilities";
 import { simulateCapabilities } from "./simulate/capabilities";
 
 // Colocated pure constants (see each provider's `capabilities.ts`), aggregated
@@ -37,6 +41,10 @@ export const SANDBOX_PROVIDER_CAPABILITIES: Record<
   freestyle: freestyleCapabilities,
   vercel: vercelCapabilities,
   instabox: instaboxCapabilities,
+  boxd: boxdCapabilities,
+  orble: orbleCapabilities,
+  runtime: runtimeCapabilities,
+  boat: boatCapabilities,
   simulate: simulateCapabilities,
 };
 
@@ -70,6 +78,22 @@ export const SANDBOX_PROVIDER_DISPLAY: Record<
   instabox: {
     label: "Instabox",
     badgeClassName: "bg-teal-700 text-white",
+  },
+  boxd: {
+    label: "Boxd",
+    badgeClassName: "bg-emerald-700 text-white",
+  },
+  orble: {
+    label: "Orble",
+    badgeClassName: "bg-violet-700 text-white",
+  },
+  runtime: {
+    label: "Runtime",
+    badgeClassName: "bg-indigo-700 text-white",
+  },
+  boat: {
+    label: "Boat",
+    badgeClassName: "bg-sky-700 text-white",
   },
   simulate: {
     label: "Simulated",

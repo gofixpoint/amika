@@ -18,6 +18,8 @@ import type { DaytonaConfig } from "../config";
 import type { SandboxCtx } from "../../../logger";
 import { getDaytonaClient } from "./client";
 import { createVmSandbox } from "./vm";
+import { rigUserAdapter } from "../../shared/rig-user";
+import { daytonaShell } from "./shell";
 import { ensureDaytonaSnapshotActive } from "./snapshot-operations";
 import { DaytonaAdapter } from "./adapter";
 import {
@@ -418,6 +420,10 @@ export async function openDaytonaAdapter(
   config: DaytonaConfig,
   providerSandboxId: string,
 ): Promise<SandboxAdapter> {
+  // On Daytona's own image, as the `amika` rig user through sudo.
+  if (config.bootsStockImage) {
+    return rigUserAdapter(daytonaShell(config, providerSandboxId));
+  }
   const daytona = getDaytonaClient(config);
   return new DaytonaAdapter(await daytona.get(providerSandboxId), daytona);
 }

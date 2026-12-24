@@ -23,4 +23,13 @@ export interface DaytonaConfig extends SandboxConfigBase {
    * see `./internal/client`.
    */
   useWebSocket?: boolean;
+  /**
+   * Sandboxes boot one of Daytona's own images, which log in as `daytona`
+   * and have no `amika` user. Create and start make the `amika` rig user,
+   * and commands and files run as it through `sudo`
+   * (`../shared/rig-user.ts`). Set for an org's own Daytona account, whose
+   * rigs boot Daytona's general `linux-vm` snapshots; Amika's images have
+   * the user already.
+   */
+  bootsStockImage?: boolean;
 }
