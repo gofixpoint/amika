@@ -67,6 +67,14 @@ type CreateSandboxRequest struct {
 	// names one of that host's own sizes, and the API refuses Provider,
 	// Snapshot, and the lifecycle timers.
 	HostID string `json:"host_id,omitempty"`
+	// CloudAccountRef, CloudAccountName, and CloudAccountID name one of the
+	// organization's cloud accounts (bring your own cloud) to run the rig in.
+	// The API takes at most one of them, and none with HostID. Set them with
+	// SetCloudAccount. All empty, the rig goes to the provider's default
+	// account, or to Amika Cloud when the provider has none.
+	CloudAccountRef  string `json:"cloud_account_ref,omitempty"`
+	CloudAccountName string `json:"cloud_account_name,omitempty"`
+	CloudAccountID   string `json:"cloud_account_id,omitempty"`
 	// Snapshot forks the new sandbox from a captured snapshot slug (remote
 	// only). nil omits the field so the server applies its default snapshot
 	// chain (repo default, else preset/size); a non-nil value boots from that
@@ -112,6 +120,16 @@ type RemoteSandboxService struct {
 	Kind          string `json:"kind,omitempty"`
 }
 
+// ResourceOwner mirrors the API's ResourceOwner schema: who owns a rig, host
+// or snapshot. Kind is "org" for the organization's own resource, or
+// "end_user" for one owned by an end-user of the organization. ExternalID is
+// the id the organization chose for that end-user, set only when Kind is
+// "end_user"; the "org" variant has no such property.
+type ResourceOwner struct {
+	Kind       string `json:"kind"`
+	ExternalID string `json:"external_id,omitempty"`
+}
+
 // RemoteSandbox mirrors the API's Sandbox schema (see
 // /api/v0beta1/sandboxes and the "Sandbox" component schema in the API's
 // OpenAPI document, served at /api/openapi.json).
@@ -130,6 +148,7 @@ type RemoteSandbox struct {
 	ID                string                 `json:"id"`
 	UserID            *string                `json:"user_id"`
 	OrgID             string                 `json:"org_id"`
+	Owner             ResourceOwner          `json:"owner"`
 	Name              string                 `json:"name"`
 	Provider          *string                `json:"provider"`
 	ProviderSandboxID *string                `json:"provider_sandbox_id"`
@@ -144,8 +163,13 @@ type RemoteSandbox struct {
 	Snapshot          *string                `json:"snapshot"`
 	CurrentSessionID  *string                `json:"current_session_id"`
 	Services          []RemoteSandboxService `json:"services"`
-	CreatedAt         string                 `json:"created_at"`
-	UpdatedAt         string                 `json:"updated_at"`
+	// CloudAccount is the organization's cloud account the rig runs in, or
+	// nil for Amika Cloud and for a rig on one of the organization's own
+	// hosts. A control plane that predates cloud accounts omits the field,
+	// which decodes as nil too: every rig it runs is on Amika Cloud.
+	CloudAccount *RemoteSandboxCloudAccount `json:"cloud_account"`
+	CreatedAt    string                     `json:"created_at"`
+	UpdatedAt    string                     `json:"updated_at"`
 
 	// --- non-required fields (omitempty allowed) ---
 
@@ -194,6 +218,13 @@ func (s *RemoteSandbox) IsBareMetal() bool {
 type RemoteSandboxCreator struct {
 	Name  *string `json:"name"`
 	Email *string `json:"email"`
+}
+
+// RemoteSandboxCloudAccount is the cloud account a rig runs in, as rig
+// responses name it.
+type RemoteSandboxCloudAccount struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // MountedSecret is one entry in RemoteSandbox.MountedSecrets: which secrets a
@@ -446,6 +477,7 @@ type SandboxSnapshot struct {
 	Snapshot          string                       `json:"snapshot"`
 	Provider          string                       `json:"provider"`
 	HostID            *string                      `json:"host_id"`
+	CloudAccountID    *string                      `json:"cloud_account_id"`
 	Description       *string                      `json:"description"`
 	SourceSandboxID   *string                      `json:"source_sandbox_id"`
 	SourceSandboxName *string                      `json:"source_sandbox_name"`
@@ -457,6 +489,8 @@ type SandboxSnapshot struct {
 	CaptureMode       *string                      `json:"capture_mode"`
 	State             string                       `json:"state"`
 	ErrorMessage      *string                      `json:"error_message"`
+	EndUserID         *string                      `json:"end_user_id"`
+	Owner             ResourceOwner                `json:"owner"`
 	CreatedAt         string                       `json:"created_at"`
 	UpdatedAt         string                       `json:"updated_at"`
 	Daytona           *ExperimentalDaytonaSnapshot `json:"daytona"`
@@ -1444,6 +1478,11 @@ type Host struct {
 	URL *string `json:"url"`
 	// OrgID is the organization the host belongs to.
 	OrgID string `json:"org_id"`
+	// EndUserID is the end-user ("eu_...") that owns the host, or nil for a
+	// host the organization owns.
+	EndUserID *string `json:"end_user_id"`
+	// Owner is who owns the host: the organization or one of its end-users.
+	Owner ResourceOwner `json:"owner"`
 	// TransportMode is how the host receives traffic: "listen" for a daemon
 	// that binds a port and registers the URL above, "tunnel" for one that
 	// binds nothing and dials an Amika gateway outbound. Never empty: a
@@ -1635,6 +1674,12 @@ func MatchHost(hosts []Host, ref string) (*Host, error) {
 }
 
 func (c *Client) doJSON(method, path string, body interface{}, out interface{}) error {
+	return c.doJSONWithHeaders(method, path, body, out, nil)
+}
+
+// doJSONWithHeaders is doJSON with extra request headers, such as
+// Idempotency-Key.
+func (c *Client) doJSONWithHeaders(method, path string, body, out interface{}, headers map[string]string) error {
 	var bodyReader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -1651,6 +1696,9 @@ func (c *Client) doJSON(method, path string, body interface{}, out interface{}) 
 	token, err := c.TokenSource.Token()
 	if err != nil {
 		return fmt.Errorf("obtaining auth token: %w", err)
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {

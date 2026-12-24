@@ -74,6 +74,10 @@ Each of these is stated in full, with its reason, in the doc it links to.
 - **Change a version's contract only in a new version.** `GET /health` lists
   the versions served and the features a control plane may rely on. See
   [API versions](docs/api-and-auth.md#api-versions).
+- **A guest gets the caller's bytes only after its `101`.** After any other
+  answer to an upgrade, hostd ends the connection. Thus a proxy's pooled
+  connection never takes a request past hostd's routing. See
+  [Upgrades](docs/service-routes.md#upgrades).
 
 **The outbound tunnel**
 
@@ -178,32 +182,43 @@ Each of these is stated in full, with its reason, in the doc it links to.
 
 - `config.example.toml` with the config schema (`config.test.ts`) and with
   `DEFAULT_SIZES` and `DEFAULT_PRESET_IMAGES` (`setup.test.ts`).
-- The `setup --skill` text with the CLI, by hand: the commands, options,
-  environment variables and error messages it names, and options on the
-  `amika` CLI commands it runs.
+- The `setup --skill` text with the CLI: `setup-skill.test.ts` parses each
+  `amika-hostd` command it names. Update by hand the error messages and
+  environment variables it names, and the options of the `amika` CLI
+  commands it runs.
+- Each runtime's installs in `src/internal/runtime-install.ts` only. Setup,
+  `capabilities update` and `up` use it; `install-amika-hostd.sh` installs
+  nothing for a runtime.
 - A blank environment variable sets nothing; ask which variable sets a
   setting through `envName`.
 - The bundle runs under plain `node` with no `node_modules`
   (`src/bundle.test.ts`).
+- `macos-image/` in the release (`scripts/package-release.sh`) with where
+  `findMacosImageFiles` looks for it (`src/internal/lume-setup.ts`), by hand:
+  `lume-setup.test.ts` checks only the checkout layout.
 
 ## Detail docs
 
 `src/internal/` is flat, so the detail lives in `docs/` by area:
 
 - [docs/installation.md](docs/installation.md) — read when changing
-  `install-amika-hostd.sh` (install, `--uninstall`) or the release bundle
-  (`scripts/bundle.mjs`, `scripts/package-release.sh`).
+  `install-amika-hostd.sh`, `amika-hostd uninstall` (`uninstall.ts`), or the
+  release bundle (`scripts/bundle.mjs`, `scripts/package-release.sh`). It
+  lists what each step installs, and where.
 - [docs/commands-and-registration.md](docs/commands-and-registration.md) —
   read when changing the CLI (`src/index.ts`, `cli.ts`, `daemon.ts`), how
   `up`, `serve` and `down` start and stop, registration with Amika
   (`amika-api.ts`), `register-url`, or the pidfile.
 - [docs/setup-and-secrets.md](docs/setup-and-secrets.md) — read when changing
-  `amika-hostd setup` (`setup.ts`, `setup-skill.ts`), secret-key regeneration,
-  or where secrets are kept (`credentials.ts`).
+  `amika-hostd setup` (`setup.ts`, `setup-skill.ts`), the runtime questions
+  and installs it shares with `capabilities update` (`runtime-choice.ts`,
+  `runtime-install.ts`, `smol-setup.ts`), secret-key
+  regeneration, or where secrets are kept (`credentials.ts`).
 - [docs/configuration.md](docs/configuration.md) — read when changing a
   setting (`config.ts`, `config.example.toml`), preset images, or the image
   cache and pre-pull (`prepull.ts`).
-- [docs/runtime.md](docs/runtime.md) — read when changing how smolvm is run
+- [docs/runtime.md](docs/runtime.md) — read when changing how Lume and its
+  macOS image are installed (`lume-setup.ts`), how smolvm is run
   (`smolvm-serve.ts`), the machine API on top of it (`machine-runtime.ts`),
   the `bare_metal` runtime (`bare-metal-runtime.ts`, `amikad-supervisor.ts`,
   `amikad-install.ts`), or the platform layer (`src/platforms/`).

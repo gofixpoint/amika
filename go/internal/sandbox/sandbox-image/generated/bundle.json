@@ -94,7 +94,6 @@
         "pi",
         "pi-web",
         "amika",
-        "amikalog",
         "amikad"
       ],
       "steps": [
@@ -210,9 +209,8 @@
           "id": "amika-clis",
           "script": "steps/85-amika-clis.sh",
           "versions": {
-            "AMIKAD_VERSION": "0.3.0",
-            "AMIKALOG_VERSION": "0.2.1",
-            "AMIKA_VERSION": "0.25.0"
+            "AMIKAD_VERSION": "0.5.0",
+            "AMIKA_VERSION": "0.29.0"
           }
         },
         {
@@ -249,7 +247,6 @@
         "pi",
         "pi-web",
         "amika",
-        "amikalog",
         "amikad",
         "docker"
       ],
@@ -366,9 +363,8 @@
           "id": "amika-clis",
           "script": "steps/85-amika-clis.sh",
           "versions": {
-            "AMIKAD_VERSION": "0.3.0",
-            "AMIKALOG_VERSION": "0.2.1",
-            "AMIKA_VERSION": "0.25.0"
+            "AMIKAD_VERSION": "0.5.0",
+            "AMIKA_VERSION": "0.29.0"
           }
         },
         {

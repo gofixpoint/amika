@@ -11,6 +11,15 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { AmikaApiError, HostTransportConflictError } from "./amika-api.js";
 import { hostPlatformFor } from "../platforms/index.js";
+
+/** A machine with everything smol needs: glibc 2.34+, KVM and resize2fs. */
+const SMOL_READY = {
+  glibcVersion: () => "2.39",
+  kvm: () => "ok" as const,
+  hasResize2fs: () => true,
+};
+import { RUNTIME_QUESTIONS } from "./runtime-choice.js";
+import type { BackgroundImageOptions } from "./lume-setup.js";
 import { PromptCancelled, runCli, USAGE, type CliDeps } from "./cli.js";
 import {
   ConfigError,
@@ -133,6 +142,7 @@ function harness(env: NodeJS.ProcessEnv = ENV) {
           servicesFile?: string;
           hiddenMachines?: () => ReadonlySet<string>;
           pullingImages?: () => ReadonlySet<string>;
+          buildingLumeImages?: () => ReadonlySet<string>;
         },
       ) => server,
     ),
@@ -161,6 +171,10 @@ function harness(env: NodeJS.ProcessEnv = ENV) {
       ) => true,
     ),
     isSmolvmRunning: vi.fn(() => false),
+    isAmikadRunning: vi.fn(() => false),
+    // smol's installs are there, so `up` and setup install nothing.
+    findSmolvm: vi.fn(() => "/opt/smolvm/smolvm"),
+    engineFiles: vi.fn(() => undefined),
     smolvmVersion: vi.fn(
       async (_env: NodeJS.ProcessEnv): Promise<string | undefined> => "1.25.0",
     ),
@@ -261,6 +275,7 @@ describe("runCli", () => {
         bareMetalRigFile: "/state/amika-hostd/bare-metal-rig.json",
         amikadStateDir: "/state/amika-hostd/amikad",
         amikadLogFile: "/state/amika-hostd/log/amikad.log",
+        amikadPidFile: "/state/amika-hostd/amikad.pid",
       },
       { isRunning: deps.isRunning, env: expect.any(Object), secretKey: SECRET },
     );
@@ -286,6 +301,7 @@ describe("runCli", () => {
           servicesFile: "/state/amika-hostd/services.json",
           hiddenMachines: expect.any(Function),
           pullingImages: expect.any(Function),
+          buildingLumeImages: expect.any(Function),
           // Only a daemon that started smolvm knows its log.
           smolvmLogFile:
             args[0] === "up" ? "/state/amika-hostd/log/smolvm.log" : undefined,
@@ -1120,6 +1136,159 @@ describe("a tunnel daemon", () => {
   });
 });
 
+describe("starting an enrolled tunnel host without an API key", () => {
+  // After a reboot, an end-user's app may have no token to hand hostd, and
+  // hostd keeps none of its own: an enrolled host must start from what the
+  // last `up` with a key stored.
+  const CREDENTIAL = "amkht_b3JnXzE.s3cret";
+  const { AMIKA_API_KEY: _apiKey, ...NO_KEY } = ENV;
+
+  /**
+   * A host whose config, at a real path, says `transport`, with the
+   * enrolment record beside it when `enrolled`, and the credential in the
+   * store when `credential`. No API key anywhere.
+   */
+  function storedHost({
+    transport = "tunnel",
+    enrolled = true,
+    credential = true,
+  }: {
+    transport?: "tunnel" | "listen";
+    enrolled?: boolean;
+    credential?: boolean;
+  } = {}) {
+    const dir = mkdtempSync(path.join(tmpdir(), "amika-hostd-"));
+    const h = harness({ ...NO_KEY, AMIKA_HOSTD_TRANSPORT: transport });
+    h.deps.loadConfigFile.mockReturnValue({
+      path: path.join(dir, "config.toml"),
+      contents: `transport = "${transport}"`,
+    });
+    if (enrolled) {
+      writeFileSync(
+        path.join(dir, "tunnel-enrolment.json"),
+        JSON.stringify({
+          host_id: "host_1",
+          generation: 2,
+          gateway_url: "wss://gateway.example/v2/host-tunnel",
+        }),
+      );
+    }
+    if (credential) h.deps.attachmentCredential.value = CREDENTIAL;
+    h.deps.startInBackground.mockResolvedValue({ pid: 77 } as never);
+    const enrol = vi.fn();
+    return { ...h, deps: { ...h.deps, enrol, write: vi.fn() }, enrol };
+  }
+
+  it("starts the daemon without calling Amika", async () => {
+    const h = storedHost();
+
+    expect(await runCli(["up"], h.deps)).toBe(0);
+
+    expect(h.deps.registerHost).not.toHaveBeenCalled();
+    expect(h.deps.setHostReport).not.toHaveBeenCalled();
+    expect(h.deps.setHostTransport).not.toHaveBeenCalled();
+    expect(h.enrol).not.toHaveBeenCalled();
+    // The same handover as any `up`: secrets over IPC, none in the env.
+    const background = h.deps.startInBackground.mock.calls as unknown as Array<
+      [string[], unknown, { env: NodeJS.ProcessEnv } & Record<string, unknown>]
+    >;
+    expect(background[0]![2]).toMatchObject({
+      secretKey: SECRET,
+      attachmentCredential: CREDENTIAL,
+    });
+    expect(background[0]![2].env).not.toHaveProperty("AMIKA_HOSTD_SECRET_KEY");
+    expect(h.out).toContain(
+      "No Amika API key, so this host started from its stored tunnel enrolment without contacting Amika.",
+    );
+    expect(h.out).toContain(
+      "Config changes (sizes, runtimes, transport) were not sent to Amika; the next `amika-hostd up` with an API key sends them.",
+    );
+  });
+
+  it("does not run setup at a terminal", async () => {
+    const h = storedHost();
+    const prompt = vi.fn(async () => undefined);
+    const promptSecret = vi.fn(async () => undefined);
+
+    expect(await runCli(["up"], { ...h.deps, prompt, promptSecret })).toBe(0);
+
+    expect(prompt).not.toHaveBeenCalled();
+    expect(promptSecret).not.toHaveBeenCalled();
+    expect(h.out).not.toContain(
+      "amika-hostd is not set up yet, so running setup first.",
+    );
+    expect(h.deps.startInBackground).toHaveBeenCalledTimes(1);
+  });
+
+  it("still needs a key for a listening host", async () => {
+    const h = storedHost({ transport: "listen" });
+
+    expect(await runCli(["up"], h.deps)).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(
+      /^amika-hostd: Missing required configuration:\n.*API key/,
+    );
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  it("still needs a key for a host never enrolled", async () => {
+    const h = storedHost({ enrolled: false });
+
+    expect(await runCli(["up"], h.deps)).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(
+      /^amika-hostd: Missing required configuration:\n.*API key/,
+    );
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  it("still needs a key when the credential is gone", async () => {
+    const h = storedHost({ credential: false });
+
+    expect(await runCli(["up"], h.deps)).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(/API key/);
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  // Setup supplies the secret key, so a host without one goes the way of
+  // an unset-up host rather than failing on the secret key alone.
+  it("still needs a key when the secret key is gone", async () => {
+    const h = storedHost();
+    const { AMIKA_HOSTD_SECRET_KEY: _secret, ...env } = h.deps.env;
+
+    expect(await runCli(["up"], { ...h.deps, env })).toBe(1);
+
+    expect(h.err.join("\n")).toMatch(
+      /^amika-hostd: Missing required configuration:\n.*API key/,
+    );
+    expect(h.deps.startInBackground).not.toHaveBeenCalled();
+  });
+
+  it("registers and enrols as before when a key is set", async () => {
+    const h = storedHost();
+    h.deps.registerHost.mockResolvedValue({ host: TUNNEL_HOST, created: true });
+    h.enrol.mockResolvedValue({
+      credential: CREDENTIAL,
+      generation: 2,
+      gateway_url: "wss://gateway.example/v2/host-tunnel",
+      transport_mode: "tunnel" as const,
+    });
+    const deps = {
+      ...h.deps,
+      env: { ...h.deps.env, AMIKA_API_KEY: "api-key" },
+    };
+
+    expect(await runCli(["up"], deps)).toBe(0);
+
+    expect(h.deps.registerHost).toHaveBeenCalledTimes(1);
+    expect(h.enrol).toHaveBeenCalledTimes(1);
+    expect(h.out.some((line) => line.includes("stored tunnel enrolment"))).toBe(
+      false,
+    );
+  });
+});
+
 describe("managing smolvm", () => {
   it("`up --fg` starts smolvm before serving and stops it after", async () => {
     const { deps, server, release, smolvm } = harness({
@@ -1537,6 +1706,18 @@ describe("down", () => {
     expect(existsSync(path.join(dir, "amika-hostd", "smolvm.url"))).toBe(false);
   });
 
+  it("stops an amikad a crashed daemon left behind", async () => {
+    const { deps, out, dir } = running();
+    writeFileSync(path.join(dir, "amika-hostd", "amikad.pid"), "777777\n");
+    deps.isAmikadRunning.mockReturnValue(true);
+    expect(await runCli(["down"], deps)).toBe(0);
+    expect(deps.stopProcess.mock.calls.map((call) => call[0])).toEqual([
+      777777,
+    ]);
+    expect(out).toEqual(["Stopping amikad (pid 777777)", "Stopped amikad"]);
+    expect(existsSync(path.join(dir, "amika-hostd", "amikad.pid"))).toBe(false);
+  });
+
   it("removes smolvm files a dead run left behind", async () => {
     const { deps, out, dir } = running();
     // Far above any real pid, so certainly not running.
@@ -1635,7 +1816,7 @@ image = "ghcr.io/gofixpoint/amika-coder:latest"
     expect(
       await runCli(["capabilities", "get"], {
         ...deps,
-        platform: hostPlatformFor("linux"),
+        platform: hostPlatformFor("linux", SMOL_READY),
       }),
     ).toBe(1);
     expect(err.join("\n")).toContain("runtime lume cannot run on this machine");
@@ -1652,7 +1833,10 @@ describe("reloading runtimes", () => {
 [presets.coder.runtimes.smol]
 image = "ghcr.io/gofixpoint/amika-coder:latest"
 `;
-  const MAC = hostPlatformFor("darwin", { arch: () => "arm64" } as never);
+  const MAC = hostPlatformFor("darwin", {
+    ...SMOL_READY,
+    arch: () => "arm64",
+  } as never);
 
   /** A harness with a real state directory, a config file, and a Mac. */
   function reloadable(contents = BASE) {
@@ -1687,6 +1871,9 @@ image = "ghcr.io/gofixpoint/amika-coder:latest"
       lumeRuntime: vi.fn(() => lume as never),
       findLume: () => "/usr/local/bin/lume",
       installLume: vi.fn(async () => {}),
+      // Lume has every image unless a test says otherwise.
+      missingMacosImages: vi.fn(async (): Promise<string[]> => []),
+      buildMacosImages: vi.fn(async (_options: BackgroundImageOptions) => {}),
     };
     return { ...h, deps, files, paths, lume };
   }
@@ -1778,8 +1965,17 @@ storage_dir = "/srv/lume"
 [presets.macos-coder.runtimes.lume]
 image = "amika-macos-coder"
 `;
+    // Started with smol only, so nothing to build yet.
+    expect(deps.buildMacosImages).not.toHaveBeenCalled();
     reload();
     expect(await waitFor(1)).toMatchObject({ ok: true });
+    // The reload turned Lume on, so the daemon builds its images now.
+    await vi.waitFor(() =>
+      expect(deps.buildMacosImages).toHaveBeenCalledOnce(),
+    );
+    expect(deps.buildMacosImages.mock.calls[0][0]).toMatchObject({
+      templates: ["amika-macos-coder"],
+    });
     await router.create({
       name: "mac",
       image: "amika-macos-coder",
@@ -1807,6 +2003,151 @@ image = "amika-macos-coder"
     stop();
     expect(await serving).toBe(0);
     expect(lume.shutdown).toHaveBeenCalled();
+  });
+
+  it("the daemon builds Lume's missing images in the background, refusing their rigs meanwhile", async () => {
+    const { deps } = reloadable(`${BASE}
+[runtimes.smol]
+[runtimes.lume]
+storage_dir = "/srv/lume"
+[presets.macos-coder.runtimes.lume]
+image = "amika-macos-coder"
+`);
+    let finish: () => void = () => {};
+    const built = new Promise<void>((resolve) => (finish = resolve));
+    const buildMacosImages = vi.fn(async (options: BackgroundImageOptions) => {
+      options.building?.add("amika-macos-coder");
+      await built;
+      options.building?.delete("amika-macos-coder");
+    });
+    let stop: () => void = () => {};
+    const stopped = new Promise<void>((resolve) => (stop = resolve));
+    const serving = runCli(["serve"], {
+      ...deps,
+      buildMacosImages,
+      shutdownSignal: () => stopped,
+    } as CliDeps);
+    await vi.waitFor(() => expect(buildMacosImages).toHaveBeenCalledOnce());
+    // Serving already: the build holds nothing up but the rigs of its image.
+    const pulling = deps.startServer.mock.calls[0][2]?.buildingLumeImages?.();
+    expect(pulling?.has("amika-macos-coder")).toBe(true);
+    // Lume's own set: smol's pre-pull set never holds a Lume template.
+    expect(
+      deps.startServer.mock.calls[0][2]
+        ?.pullingImages?.()
+        .has("amika-macos-coder"),
+    ).toBe(false);
+    const options = buildMacosImages.mock.calls[0][0];
+    expect(options.templates).toEqual(["amika-macos-coder"]);
+    expect(options.signal?.aborted).toBe(false);
+    finish();
+    await vi.waitFor(() => expect(pulling?.size).toBe(0));
+    stop();
+    expect(await serving).toBe(0);
+  });
+
+  describe("the background Lume build across reloads", () => {
+    const LUME_ON = `${BASE}
+[runtimes.smol]
+[runtimes.lume]
+storage_dir = "/srv/lume"
+[presets.macos-coder.runtimes.lume]
+image = "amika-macos-coder"
+`;
+
+    /** A daemon serving `contents`, whose builds wait until released. */
+    function serving(contents: string) {
+      const h = reloadable(contents);
+      const releases: (() => void)[] = [];
+      const buildMacosImages = vi.fn(
+        (_options: BackgroundImageOptions) =>
+          new Promise<void>((resolve) => releases.push(resolve)),
+      );
+      let reload: () => void = () => {};
+      let stop: () => void = () => {};
+      const stopped = new Promise<void>((resolve) => (stop = resolve));
+      const running = runCli(["serve"], {
+        ...h.deps,
+        buildMacosImages,
+        shutdownSignal: () => stopped,
+        reloadSignal: (handler: () => void) => {
+          reload = handler;
+          return () => {};
+        },
+      } as CliDeps);
+      const reloaded = async (seq: number) => {
+        await vi.waitFor(() => {
+          const result = JSON.parse(
+            readFileSync(h.paths.reloadResultFile, "utf8"),
+          );
+          expect(result.seq).toBe(seq);
+        });
+      };
+      return {
+        ...h,
+        buildMacosImages,
+        releases,
+        reload: () => reload(),
+        reloaded,
+        finish: async () => {
+          stop();
+          expect(await running).toBe(0);
+        },
+      };
+    }
+
+    it("looks again once a build is done when a reload came during it", async () => {
+      const d = serving(LUME_ON);
+      await vi.waitFor(() => expect(d.buildMacosImages).toHaveBeenCalledOnce());
+      d.files.config = `${LUME_ON}
+[presets.macos-xcode.runtimes.lume]
+image = "amika-macos-xcode"
+`;
+      d.reload();
+      await d.reloaded(1);
+      // One build at a time: the reload does not start a second.
+      expect(d.buildMacosImages).toHaveBeenCalledOnce();
+      d.releases[0]();
+      await vi.waitFor(() =>
+        expect(d.buildMacosImages).toHaveBeenCalledTimes(2),
+      );
+      expect(d.buildMacosImages.mock.calls[1][0].templates).toEqual([
+        "amika-macos-coder",
+        "amika-macos-xcode",
+      ]);
+      d.releases[1]();
+      await d.finish();
+    });
+
+    it("stops a build still running when the daemon stops, and waits for its cleanup", async () => {
+      const d = serving(LUME_ON);
+      await vi.waitFor(() => expect(d.buildMacosImages).toHaveBeenCalledOnce());
+      const { signal } = d.buildMacosImages.mock.calls[0][0];
+      let done = false;
+      const finished = d.finish().then(() => (done = true));
+      await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+      // The build is still cleaning up, so the daemon has not stopped.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(done).toBe(false);
+      d.releases[0]();
+      await finished;
+      expect(done).toBe(true);
+    });
+
+    it("stops the build when a reload turns Lume off", async () => {
+      const d = serving(LUME_ON);
+      await vi.waitFor(() => expect(d.buildMacosImages).toHaveBeenCalledOnce());
+      const { signal } = d.buildMacosImages.mock.calls[0][0];
+      expect(signal?.aborted).toBe(false);
+      d.files.config = `${BASE}
+[runtimes.smol]
+`;
+      d.reload();
+      await d.reloaded(1);
+      await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+      d.releases[0]();
+      await d.finish();
+    });
   });
 
   describe("capabilities update", () => {
@@ -1860,10 +2201,97 @@ image = "amika-macos-coder"
       });
     });
 
+    describe("--enable lume, with its image missing", () => {
+      const missingImage = (deps: ReturnType<typeof reloadable>["deps"]) => ({
+        ...deps,
+        missingMacosImages: vi.fn(async () => ["amika-macos-coder"]),
+      });
+
+      it("plans the background build with what it costs, and turns Lume on without waiting for it", async () => {
+        const { deps, out, files } = reloadable();
+        const missing = missingImage(deps);
+        expect(
+          await runCli(
+            ["capabilities", "update", "--enable", "lume", "--yes"],
+            missing,
+          ),
+        ).toBe(0);
+        expect(out.join("\n")).toMatch(
+          /- Build the macOS image amika-macos-coder in amika-hostd's background, refusing macOS rigs until it is done\. This downloads .*about 20 GB/,
+        );
+        expect(files.config).toContain("[runtimes.lume]");
+        // The daemon builds it, not this command.
+        expect(missing.buildMacosImages).not.toHaveBeenCalled();
+      });
+
+      it("with Lume already on, changes no file and leaves the build to the next start", async () => {
+        const { deps, out, files } = reloadable(`${BASE}
+[runtimes.smol]
+[runtimes.lume]
+storage_dir = "/srv/lume"
+
+[presets.macos-coder.runtimes.lume]
+image = "amika-macos-coder"
+`);
+        const before = files.config;
+        const missing = missingImage(deps);
+        expect(
+          await runCli(
+            ["capabilities", "update", "--enable", "lume", "--yes"],
+            missing,
+          ),
+        ).toBe(0);
+        expect(missing.writeConfigFile).not.toHaveBeenCalled();
+        expect(out).toContain(
+          "  - amika-hostd is not running; `amika-hostd up` applies it",
+        );
+        expect(files.config).toBe(before);
+      });
+    });
+
+    describe("with no runtime named", () => {
+      it("asks about each runtime this machine can run", async () => {
+        const { deps, files } = reloadable();
+        // smol: keep; lume: no; bare_metal: yes; then apply.
+        const answers = ["", "n", "y", "y"];
+        const asking = {
+          ...deps,
+          prompt: vi.fn(async (_q: string) => answers.shift()),
+          installAmikad: vi.fn(async () => "/data/amikad/amikad"),
+          strictModesViolation: vi.fn(() => undefined),
+          platform: hostPlatformFor("darwin", {
+            ...SMOL_READY,
+            arch: () => "arm64",
+            path: "",
+            isExecutable: (file) => file === "/usr/sbin/sshd",
+          }),
+        };
+        expect(await runCli(["capabilities", "update"], asking)).toBe(0);
+        expect(asking.prompt.mock.calls.map(([q]) => q)).toEqual([
+          `${RUNTIME_QUESTIONS.smol} [Y/n] `,
+          `${RUNTIME_QUESTIONS.lume} [y/N] `,
+          `${RUNTIME_QUESTIONS.bare_metal} [y/N] `,
+          "Apply this plan? [y/N] ",
+        ]);
+        expect(files.config).toContain("[runtimes.bare_metal]");
+        expect(files.config).not.toContain("[runtimes.lume]");
+      });
+
+      it("needs a terminal", async () => {
+        const { deps, err, files } = reloadable();
+        expect(await runCli(["capabilities", "update"], deps)).toBe(1);
+        expect(err.join("\n")).toContain(
+          "with no terminal, pass --enable <runtime> or --disable <runtime>",
+        );
+        expect(files.config).toBe(BASE);
+      });
+    });
+
     describe("--enable bare_metal", () => {
       /** A Mac with an sshd, unless `sshd` is false. */
       const mac = ({ sshd = true } = {}) =>
         hostPlatformFor("darwin", {
+          ...SMOL_READY,
           arch: () => "arm64",
           path: "",
           isExecutable: (file) => sshd && file === "/usr/sbin/sshd",
@@ -1891,7 +2319,7 @@ image = "amika-macos-coder"
         expect(metal.installAmikad).toHaveBeenCalledOnce();
         expect(files.config).toContain("[runtimes.smol]");
         expect(files.config).toContain("[runtimes.bare_metal]");
-        expect(out.join("\n")).toMatch(/Install amikad into .*no sudo/);
+        expect(out.join("\n")).toMatch(/Install amikad \S+ into .*no sudo/);
       });
 
       it("refuses a machine with no sshd, changing nothing", async () => {
@@ -1929,6 +2357,29 @@ storage_dir = "/srv/lume"
         "lume has 1 rig (ios-build). Delete it, then try again.",
       );
     });
+  });
+});
+
+describe("uninstall", () => {
+  it("stops the daemon first, but not on a dry run", async () => {
+    const dir = pidDir();
+    const env = { XDG_STATE_HOME: dir, HOME: dir };
+    const dry = harness(env);
+    dry.deps.isRunning.mockReturnValue(true);
+    expect(await runCli(["uninstall", "--dry-run"], dry.deps)).toBe(0);
+    expect(dry.deps.stopProcess).not.toHaveBeenCalled();
+
+    const real = harness(env);
+    real.deps.isRunning.mockReturnValue(true);
+    // No Lume here, so nothing reaches this machine's own.
+    const noLume = { ...real.deps, findLume: () => undefined };
+    expect(await runCli(["uninstall", "--yes"], noLume)).toBe(0);
+    expect(real.deps.stopProcess.mock.calls[0][0]).toBe(999999);
+  });
+
+  it("refuses options it does not take", async () => {
+    const { deps } = harness();
+    expect(await runCli(["uninstall", "--enable", "smol"], deps)).toBe(2);
   });
 });
 
@@ -2190,6 +2641,44 @@ image = "ghcr.io/gofixpoint/amika-coder:latest"
       expect(deps.credentials.value).toBe("amk_123");
     });
 
+    it("turns runtimes on and off with --enable and --disable, asking nothing", async () => {
+      const h = piped("amk_123");
+      const deps = {
+        ...h.deps,
+        platform: hostPlatformFor("darwin", {
+          ...SMOL_READY,
+          arch: () => "arm64",
+        } as never),
+        findLume: () => "/usr/local/bin/lume",
+      };
+      expect(
+        await runCli(["setup", "--non-interactive", "--enable", "lume"], deps),
+      ).toBe(0);
+      expect(h.files[CONFIG_PATH]).toContain("[runtimes.lume]");
+      expect(h.files[CONFIG_PATH]).toContain("[runtimes.smol]");
+    });
+
+    it("refuses --enable for a runtime this machine cannot run, writing nothing", async () => {
+      const h = piped("amk_123");
+      const deps = {
+        ...h.deps,
+        platform: hostPlatformFor("linux", SMOL_READY),
+      };
+      expect(
+        await runCli(["setup", "--non-interactive", "--enable", "lume"], deps),
+      ).toBe(1);
+      expect(h.err.join("\n")).toContain("This machine cannot run lume");
+      expect(h.files).toEqual({});
+    });
+
+    it("takes no --enable with --skill", async () => {
+      const { deps, err } = piped("");
+      expect(await runCli(["setup", "--skill", "--enable", "lume"], deps)).toBe(
+        2,
+      );
+      expect(err[0]).toContain("--skill takes no --enable or --disable");
+    });
+
     it("defaults to this machine's hostname", async () => {
       const { deps, files } = piped("amk_123");
       expect(await runCli(["setup", "--non-interactive"], deps)).toBe(0);
@@ -2379,17 +2868,19 @@ image = "ghcr.io/gofixpoint/amika-coder:latest"
     );
   });
 
-  it("`up` sets up a fresh install from the installer's config without asking about the secret key", async () => {
-    // The installer seeds the example with this machine's hostname.
+  it("`up` sets up a config that names only a hostname without asking about the secret key", async () => {
     const seeded = readFileSync(
       path.join(import.meta.dirname, "../../config.example.toml"),
       "utf8",
     ).replace('# hostname = "my-host"', 'hostname = "builder"');
-    const { deps, files } = unconfigured([""], ["amk_123"]);
+    const { deps: base, files } = unconfigured([""], ["amk_123"]);
+    const deps = { ...base, platform: hostPlatformFor("linux", SMOL_READY) };
     files[CONFIG_PATH] = seeded;
     expect(await runCli(["up"], deps)).toBe(0);
     expect(deps.prompt.mock.calls.map(([question]) => question)).toEqual([
       "Hostname [builder]: ",
+      `\n${RUNTIME_QUESTIONS.smol} [Y/n] `,
+      `\n${RUNTIME_QUESTIONS.bare_metal} [y/N] `,
     ]);
     expect(deps.keychainSecret.value).toBe(SECRET);
     expect(files[CONFIG_PATH]).toMatch(/^secret_store = "keychain"$/m);
@@ -2654,6 +3145,8 @@ image = "ghcr.io/gofixpoint/amika-coder:latest"
 
 describe("the bare_metal runtime", () => {
   const PLATFORM = hostPlatformFor("linux", {
+    ...SMOL_READY,
+    isExecutable: (file) => file === "/usr/sbin/sshd",
     availableParallelism: () => 8,
     totalmem: () => 16 * 1024 ** 3,
     statfs: () => ({ bsize: 4096, blocks: (500 * 1024 ** 3) / 4096 }),
@@ -2683,6 +3176,7 @@ describe("the bare_metal runtime", () => {
       ...h.deps,
       platform: PLATFORM,
       sshUser: () => "jakub",
+      strictModesViolation: vi.fn(() => undefined),
       installAmikad,
     };
     return { ...h, deps, installAmikad, state };
@@ -2777,5 +3271,20 @@ describe("the bare_metal runtime", () => {
     const h = configured(SIZES);
     expect(await runCli(["up"], h.deps)).toBe(0);
     expect(h.installAmikad).not.toHaveBeenCalled();
+  });
+
+  it("installs no engine on `up`, which the daemon does not load", async () => {
+    const h = configured(SIZES);
+    const installEngine = vi.fn(async () => {});
+    const deps = {
+      ...h.deps,
+      engineFiles: () => ({
+        dir: "/nonexistent/hostd",
+        checksums: `${"a".repeat(64)}  smolmachines-linux-x64-gnu-1.22.2.tgz\n`,
+      }),
+      installEngine,
+    };
+    expect(await runCli(["up"], deps)).toBe(0);
+    expect(installEngine).not.toHaveBeenCalled();
   });
 });

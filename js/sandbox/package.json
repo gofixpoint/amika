@@ -9,7 +9,8 @@
     "./config-env": "./src/config-from-env.ts",
     "./smol": "./src/providers/smol/provider.ts",
     "./lume": "./src/providers/lume/provider.ts",
-    "./hostd-service-tokens": "./src/providers/amika-hostd/service-tokens.ts"
+    "./hostd-service-tokens": "./src/providers/amika-hostd/service-tokens.ts",
+    "./orble-ssh-keys": "./src/providers/orble/ssh-keys.ts"
   },
   "scripts": {
     "lint": "eslint .",
@@ -22,13 +23,14 @@
   },
   "dependencies": {
     "@amika/service-auth": "workspace:*",
-    "@daytona/api-client": "0.203.0",
-    "@daytonaio/sdk": "0.203.0",
+    "@boxd-sh/sdk": "0.3.2",
+    "@daytona/api-client": "0.234.3",
+    "@daytonaio/sdk": "0.234.3",
     "@vercel/sandbox": "^3.0.0",
     "e2b": "2.51.0",
     "freestyle": "^0.1.63",
     "p-retry": "^7.1.1",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",
@@ -39,8 +41,8 @@
     "prettier": "3.8.3",
     "tsx": "4.21.0",
     "typescript": "^5",
-    "typescript-eslint": "^8.55.0",
-    "vite": "7.3.7",
+    "typescript-eslint": "^8.74.0",
+    "vite": "7.3.8",
     "vitest": "4.1.12"
   }
 }

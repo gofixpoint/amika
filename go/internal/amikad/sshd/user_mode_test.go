@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,16 +44,14 @@ func testUserManager(t *testing.T) (*Manager, Paths, *strictModesPlatform) {
 }
 
 func TestRenderConfigAllowsOnlyTheManagedUser(t *testing.T) {
-	t.Setenv(EnvManagedUser, "")
-	paths := DefaultPaths()
+	paths := DefaultPaths("")
 	if !strings.Contains(RenderConfig(paths), "\nAllowUsers amika\n") {
 		t.Fatalf("default config does not admit amika:\n%s", RenderConfig(paths))
 	}
-	t.Setenv(EnvManagedUser, "builder")
-	paths = DefaultPaths()
+	paths = DefaultPaths("builder")
 	config := RenderConfig(paths)
 	if !strings.Contains(config, "\nAllowUsers builder\n") || strings.Contains(config, "AllowUsers amika") {
-		t.Fatalf("AllowUsers does not follow %s:\n%s", EnvManagedUser, config)
+		t.Fatalf("AllowUsers does not follow the managed user:\n%s", config)
 	}
 	if paths.AuthorizedKeys != "/home/builder/.ssh/authorized_keys" {
 		t.Fatalf("authorized keys = %q", paths.AuthorizedKeys)
@@ -124,6 +123,38 @@ func TestUserModeSetupKeepsStateInStateDirectory(t *testing.T) {
 	}
 }
 
+func TestUserModeSetupMakesBundledTerminfoResolvable(t *testing.T) {
+	skipUnlessSecureWrites(t)
+	manager, paths, _ := testUserManager(t)
+	if err := manager.Setup(context.Background(), SetupOptions{ForceOverwrite: true}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	config, err := os.ReadFile(paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(config), "AcceptEnv LANG LC_*\n") ||
+		strings.Contains(string(config), "SetEnv LANG=") {
+		t.Fatalf("bare-metal config must accept the client's locale:\n%s", config)
+	}
+	setEnv := "SetEnv \"TERMINFO_DIRS=" + paths.TerminfoDirectory + ":\"\n"
+	if !strings.Contains(string(config), setEnv) {
+		t.Fatalf("config missing %q:\n%s", setEnv, config)
+	}
+
+	infocmp, err := exec.LookPath("infocmp")
+	if err != nil {
+		t.Skip("infocmp not installed")
+	}
+	for _, term := range []string{"xterm-ghostty", "ghostty"} {
+		command := exec.Command(infocmp, term)
+		command.Env = []string{"TERMINFO_DIRS=" + paths.TerminfoDirectory + ":"}
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("infocmp %s: %v\n%s", term, err, output)
+		}
+	}
+}
+
 func TestUserModeSetupFailsWhenStrictModesWouldRejectKeys(t *testing.T) {
 	skipUnlessSecureWrites(t)
 	manager, paths, fake := testUserManager(t)
@@ -133,5 +164,13 @@ func TestUserModeSetupFailsWhenStrictModesWouldRejectKeys(t *testing.T) {
 	}
 	if _, err := os.Stat(paths.Config); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("config written despite insecure directory: %v", err)
+	}
+}
+
+func TestRenderConfigKeepsTerminfoDirectoryWithSpaceAsOneValue(t *testing.T) {
+	paths := UserPaths("/home/a b/state", "alice", 2222)
+	want := "SetEnv \"TERMINFO_DIRS=/home/a b/state/terminfo:\"\n"
+	if config := RenderConfig(paths); !strings.Contains(config, want) {
+		t.Fatalf("config missing %q:\n%s", want, config)
 	}
 }

@@ -20,12 +20,12 @@
     "@amika/sandbox": "workspace:*",
     "@amika/service-auth": "workspace:*",
     "@amika/tunnel-protocol": "workspace:*",
-    "@hono/node-server": "1.19.15",
-    "hono": "4.13.11",
+    "@hono/node-server": "2.1.7",
+    "hono": "4.13.27",
     "smol-toml": "1.9.0",
     "smolmachines": "1.22.2",
-    "ws": "8.20.1",
-    "zod": "4.4.3"
+    "ws": "8.23.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",
@@ -37,8 +37,8 @@
     "prettier": "3.8.3",
     "tsx": "4.21.0",
     "typescript": "^5",
-    "typescript-eslint": "^8.55.0",
-    "vite": "7.3.7",
+    "typescript-eslint": "^8.74.0",
+    "vite": "7.3.8",
     "vitest": "4.1.12"
   }
 }

@@ -5,6 +5,8 @@
  * `setup --non-interactive` instead. It is a SKILL.md document, so an agent
  * can also save it as a skill.
  */
+import { MACOS_IMAGE_COST } from "./lume-setup.js";
+import type { RuntimeName } from "./runtimes.js";
 
 /** What the instructions name, as this host resolves it. */
 export interface SkillContext {
@@ -14,12 +16,27 @@ export interface SkillContext {
   logFile: string;
   /** Where the daemon listens, as a URL this machine can reach. */
   localUrl: string;
+  /** The runtimes this machine can run. */
+  runtimes: readonly RuntimeName[];
 }
+
+/** How step 3 describes each runtime to the agent. */
+const RUNTIME_NOTES: Record<RuntimeName, string> = {
+  smol: `- **smol**: Linux VMs. On by default. Turning it on installs smolvm and
+  its engine (over 100 MB).`,
+  lume: `- **lume**: macOS VMs. Off by default. Turning it on installs Lume and
+  builds a macOS image on this Mac. ${MACOS_IMAGE_COST} Tell the operator
+  this before asking, and turn it on only if they say yes to it.`,
+  bare_metal: `- **bare_metal**: this machine itself, as one rig. Amika gets SSH to it as
+  the operator's own account, and copies nothing onto it. It needs an
+  \`sshd\` binary (the system service need not run). Off by default.`,
+};
 
 export function setupSkill({
   configPath,
   logFile,
   localUrl,
+  runtimes,
 }: SkillContext): string {
   return `---
 name: amika-hostd-setup
@@ -31,7 +48,8 @@ description: Set up this machine as an Amika host with amika-hostd, without inte
 \`amika-hostd setup\` asks its questions in a terminal, so run
 \`amika-hostd setup --non-interactive\` instead. It asks nothing: it keeps
 whatever is already set up, generates this host's secret key if there is
-none, and writes the config with default rig sizes and images:
+none, installs what each runtime that is on needs, and writes the config
+with default rig sizes and images:
 
     ${configPath}
 
@@ -46,8 +64,8 @@ secret key, so never \`cat\` it; read only the lines you need:
 
     grep -E '^\\s*(hostname|transport)\\s*=' ${shellQuote(configPath)}
 
-If the config has a \`hostname\` (the installer fills in this machine's
-name), keep it: changing it registers a new host. Otherwise ask the operator
+If the config has a \`hostname\`, keep it: changing it registers a new
+host. Otherwise ask the operator
 what to call this host, suggesting this machine's own name, lowercased
 (\`hostname\`).
 
@@ -58,10 +76,10 @@ There are two transports:
 - **Tunnel**, the default: the daemon dials out to Amika's gateway and binds
   no port. Nothing is exposed and there is no URL to register, so it works
   behind a home router or a firewall that allows outbound HTTPS. It needs a
-  user-scoped API key (step 3).
+  user-scoped API key (step 4).
 - **Listen**: the daemon binds ${localUrl}, and the operator exposes that
   port to the internet over HTTPS themselves (ngrok, Cloudflare Tunnel, a
-  port forward), then registers the public URL with Amika (step 5).
+  port forward), then registers the public URL with Amika (step 6).
 
 \`AMIKA_HOSTD_TRANSPORT\`, if set, beats the config's \`transport\` line,
 which beats the default. Choose listen if any of these hold:
@@ -77,17 +95,53 @@ which beats the default. Choose listen if any of these hold:
 
 Otherwise use the tunnel, and do not ask.
 
-## 3. Run setup
+## 3. Choose what the host runs
+
+The host runs rigs on runtimes. This machine can run ${runtimes.map((name) => `\`${name}\``).join(", ") || "none"}.
+Ask the operator about each of them, one at a time, before setup installs
+anything. With no answer, keep what the config says (on a new host, only
+\`smol\` is on):
+
+${runtimes.map((name) => RUNTIME_NOTES[name]).join("\n")}
+
+Turn each runtime on or off with \`--enable <runtime>\` or
+\`--disable <runtime>\` on every setup command in step 4, written as
+\`<runtimes>\` there. To make this machine the host's only rig, pass
+\`--enable bare_metal --disable smol\`.
+
+To change the runtimes later, show the operator the plan first, then run the
+same flags with \`--yes\` once they agree:
+
+    amika-hostd capabilities update --enable bare_metal --dry-run --json
+    amika-hostd capabilities update --enable bare_metal --yes
+
+\`--disable <runtime>\` is refused while that runtime has rigs.
+${
+  runtimes.includes("lume")
+    ? `
+With Lume on, the daemon builds the macOS image in the background once it
+runs (after \`up\`, or the reload \`capabilities update\` sends a running
+daemon), and that takes 30 minutes or more. Nothing waits for it, but until
+it is built a macOS rig is refused, saying Lume has not finished setting up.
+Tell the operator, and point them at the daemon's log for its progress:
+${logFile}. A failed build is logged there, and the next \`up\` or
+\`amika-hostd reload\` tries again.
+`
+    : ""
+}
+## 4. Run setup
 
 Setup needs the operator's Amika API key the first time, and stores it. If
 \`AMIKA_API_KEY\` or \`AMIKA_HOSTD_API_KEY\` is already set in your
 environment, setup and \`up\` use it and nothing needs passing, but it is
 not stored, so keep it set for \`up\` and \`register-url\`. If setup stored a
 key on an earlier run, it keeps that one, and nothing needs passing either.
+Once a tunnelled host has run \`amika-hostd up\` with a key, later
+\`amika-hostd up\` runs start it from its stored enrolment without one.
 
 So first run setup with nothing on its input:
 
-    amika-hostd setup --non-interactive --hostname <name> < /dev/null
+    amika-hostd setup --non-interactive --hostname <name> <runtimes> < /dev/null
 
 If that succeeds, setup has a key; go on to "Set the transport" below. Only
 if it fails with "pipe the Amika API key into
@@ -119,7 +173,7 @@ leaves.
 
   For a listening host:
 
-      amika auth api-key create --name <name>-hostd --out <dir>/api-key
+      amika auth api-key create --name <name>-hostd --permission org:access --out <dir>/api-key
 
   A CLI signed in with an organization key cannot make a user-scoped one;
   if that fails, make the key by hand instead.
@@ -133,11 +187,16 @@ leaves.
 
 Pipe the file straight into setup:
 
-    amika-hostd setup --non-interactive --hostname <name> < <dir>/api-key
+    amika-hostd setup --non-interactive --hostname <name> <runtimes> < <dir>/api-key
 
-Delete the directory once setup succeeds, or when you stop trying:
+If that run fails for a reason other than the key itself, keep \`<dir>\`,
+fix the cause, and pipe the same file in again rather than making another
+key. Delete the directory once setup succeeds, or when you stop trying:
 
     rm -rf <dir>
+
+If you stop before setup succeeds, tell the operator the key you made may
+be unused, so they can delete it at \`/settings/api-keys\`.
 
 Never \`cat\`, open, copy, or otherwise read that file yourself; only
 redirect it into \`amika-hostd setup\`.
@@ -155,9 +214,11 @@ If setup says:
   keep the secrets in files only they can read instead. If they agree, run
   setup again with \`AMIKA_HOSTD_SECRET_STORE=file\` before the command;
   setup records the choice in the config.
-- **it cannot read the keychain, or "No secret key found"**: the keychain
-  may be locked. Ask the operator to unlock it, then run setup again. Do not
-  work around it: replacing a secret key Amika already has locks Amika out.
+- **it cannot read the keychain, "No secret key found", or "secret-tool did
+  not answer"**: the keychain may be locked, and its unlock prompt may be
+  waiting on the operator's screen, possibly behind other windows. Ask the
+  operator to unlock it, then run setup again. Do not work around it:
+  replacing a secret key Amika already has locks Amika out.
 
 Setup never changes an existing secret key here. Only the operator should,
 by running \`amika-hostd setup\` in a terminal and choosing to regenerate it.
@@ -175,27 +236,6 @@ or not) with this one, or add it above the first \`[\` line:
 If \`AMIKA_HOSTD_TRANSPORT\` is set to \`tunnel\`, it overrides that line:
 tell the operator.
 
-## 4. Choose what the host runs
-
-The host runs rigs on runtimes. Ask the operator which they want. With no
-answer, keep what the config says (only \`smol\` when it lists none):
-
-- **smol**: Linux VMs. On by default.
-- **lume**: macOS VMs, only on a Mac with Apple Silicon.
-- **bare_metal**: this machine itself, as one rig. Amika gets SSH to it as
-  the operator's own account, and copies nothing onto it. It needs an
-  \`sshd\` binary (the system service need not run).
-
-Change them with \`capabilities update\`. Show the operator the plan first,
-then run the same flags with \`--yes\` once they agree:
-
-    amika-hostd capabilities update --enable bare_metal --dry-run --json
-    amika-hostd capabilities update --enable bare_metal --yes
-
-\`--disable <runtime>\` turns one off. It is refused while that runtime has
-rigs. To make this machine the host's only rig, also pass
-\`--disable smol\`.
-
 ## 5. Start the daemon
 
     amika-hostd up
@@ -205,7 +245,7 @@ starts the daemon and smolvm in the background. A tunnelled host enrols
 with Amika's gateway and connects out to it. A listening host binds a port
 (${localUrl} by this host's config) and prints the local address; if it
 differs, use the printed one below. If \`up\` fails with "Missing required
-configuration", step 3 is not done; the message names what is missing.
+configuration", step 4 is not done; the message names what is missing.
 
 If it fails with:
 
@@ -217,9 +257,6 @@ If it fails with:
   \`amika-hostd setup\` in a terminal.
 - **\`host_tunnel_not_enabled\`**: this Amika deployment has no tunnel.
   Tell the operator, and offer to listen instead (step 2).
-- **\`byoc_not_activated\`**: the organization has not activated its own
-  hosts. Tell the operator to enter their activation code in the Amika web
-  app, under **Your hosts** in the create-rig form.
 
 ## 6. Make the host reachable
 

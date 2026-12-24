@@ -155,14 +155,16 @@ func TestPresetPiSetup_ServesPiWebAuthenticatedOnEveryInterface(t *testing.T) {
 	}
 }
 
-func TestPresetPreSetup_RegistersAmikalogHooksAsRuntimeUser(t *testing.T) {
+// The image does not install amikalog, so boot must not register its Claude
+// Code and Codex hooks.
+func TestPresetPreSetup_DoesNotRegisterAgentHooks(t *testing.T) {
 	data, err := sandboxImageFS.ReadFile("sandbox-image/assets/hooks/pre-setup.sh")
 	if err != nil {
 		t.Fatalf("ReadFile failed: %v", err)
 	}
 
-	if !strings.Contains(string(data), "sudo -H -u amika /usr/local/bin/amikalog start") {
-		t.Fatal("pre-setup.sh should register amikalog hooks as the runtime user")
+	if strings.Contains(string(data), "amikalog") {
+		t.Fatal("pre-setup.sh should not run amikalog")
 	}
 }
 
@@ -219,6 +221,30 @@ func TestPresetBashErrorPrelude_LogsErrTrapDetails(t *testing.T) {
 	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("bash-error-prelude.sh missing %q", want)
+		}
+	}
+}
+
+// A rig that boots the provider's own image keeps the amika user's home
+// where the provider puts it (Instabox: /data/home), so the hooks read it
+// from the account database instead of assuming /home/amika.
+func TestPresetHooks_UseTheAmikaUsersOwnHome(t *testing.T) {
+	for _, hook := range []string{"pre-setup.sh", "post-setup.sh"} {
+		data, err := sandboxImageFS.ReadFile("sandbox-image/assets/hooks/" + hook)
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", hook, err)
+		}
+		content := string(data)
+		if !strings.Contains(content, "getent passwd amika | cut -d: -f6") {
+			t.Fatalf("%s does not read the amika user's home", hook)
+		}
+		for _, line := range strings.Split(content, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			if strings.Contains(line, "/home/amika") && !strings.Contains(line, ":-/home/amika}") {
+				t.Fatalf("%s hard-codes /home/amika: %q", hook, line)
+			}
 		}
 	}
 }

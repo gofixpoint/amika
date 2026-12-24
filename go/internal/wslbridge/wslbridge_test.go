@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -97,21 +98,27 @@ func TestUserProfileRejectsGarbage(t *testing.T) {
 
 func TestResolveTarget(t *testing.T) {
 	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
-	stubInterop(t, map[string]string{
+	calls := stubInterop(t, map[string]string{
 		"cmd.exe": "C:\\Users\\hrishikesh\r\n",
-		"wslpath": "/mnt/c/Users/hrishikesh/.ssh\n",
+		"wslpath": "/mnt/c/Users/hrishikesh\n",
 	})
 	target, err := ResolveTarget()
 	if err != nil {
 		t.Fatalf("ResolveTarget: %v", err)
 	}
 	want := Target{
+		Home:          "/mnt/c/Users/hrishikesh",
 		SSHDir:        "/mnt/c/Users/hrishikesh/.ssh",
 		SSHDirWindows: `C:\Users\hrishikesh\.ssh`,
 		Distro:        "Ubuntu",
 	}
 	if target != want {
 		t.Fatalf("ResolveTarget = %+v, want %+v", target, want)
+	}
+	// Home is the converted profile itself; converting a subdirectory such as
+	// .ssh would nest every Windows-side path one level too deep.
+	if !slices.Contains(*calls, `wslpath -u C:\Users\hrishikesh`) {
+		t.Fatalf("interop calls = %q, want the profile converted with wslpath", *calls)
 	}
 }
 
@@ -268,6 +275,72 @@ func TestLaunchDetachedRejectsCmdMetacharacters(t *testing.T) {
 	}
 	if launched != 1 {
 		t.Fatalf("execDetached ran %d times, want 1", launched)
+	}
+}
+
+// TestOpenURL covers the check that keeps a launch from reporting success when
+// no Windows app handles the link. Only a definite "not installed" stops it.
+func TestOpenURL(t *testing.T) {
+	tests := []struct {
+		name      string
+		url       string
+		status    string
+		queryErr  error
+		wantErr   error
+		wantQuery string
+	}{
+		{name: "installed", url: "claude://code/new", status: "Available\r\n", wantQuery: "[uri]'claude://x'"},
+		{name: "not installed", url: "codex://", status: "AppNotInstalled\r\n", wantErr: ErrNoURLHandler, wantQuery: "[uri]'codex://x'"},
+		{name: "installed but updating", url: "codex://", status: "AppUnavailable\r\n", wantQuery: "[uri]'codex://x'"},
+		{name: "query fails", url: "codex://", queryErr: errors.New("powershell.exe is blocked"), wantQuery: "[uri]'codex://x'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var script string
+			prevInterop := runInterop
+			runInterop = func(name string, args ...string) (string, error) {
+				if name != "powershell.exe" {
+					t.Errorf("interop ran %q, want powershell.exe", name)
+				}
+				script = args[len(args)-1]
+				return tt.status, tt.queryErr
+			}
+			var launched [][]string
+			prevExec := execDetached
+			execDetached = func(name string, args ...string) error {
+				launched = append(launched, append([]string{name}, args...))
+				return nil
+			}
+			t.Cleanup(func() { runInterop, execDetached = prevInterop, prevExec })
+
+			if err := OpenURL(tt.url); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("OpenURL = %v, want %v", err, tt.wantErr)
+			}
+			if !strings.Contains(script, tt.wantQuery) || strings.Contains(script, `"`) {
+				t.Errorf("query script must contain %s and no double quotes:\n%s", tt.wantQuery, script)
+			}
+			var want [][]string
+			if tt.wantErr == nil {
+				want = [][]string{{"cmd.exe", "/c", "start", "", tt.url}}
+			}
+			if !reflect.DeepEqual(launched, want) {
+				t.Errorf("launched %q, want %q", launched, want)
+			}
+		})
+	}
+}
+
+// TestOpenURLRejectsMissingScheme keeps text that is not a plain URL scheme
+// out of the PowerShell query.
+func TestOpenURLRejectsMissingScheme(t *testing.T) {
+	calls := stubInterop(t, nil)
+	for _, bad := range []string{"", "claude", "x';calc;'://"} {
+		if err := OpenURL(bad); err == nil {
+			t.Errorf("OpenURL accepted %q", bad)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("interop calls = %q, want none", *calls)
 	}
 }
 

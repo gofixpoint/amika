@@ -7,14 +7,28 @@
  */
 import { randomBytes } from "node:crypto";
 import { hostname as osHostname, userInfo } from "node:os";
+import path from "node:path";
 import { currentHostPlatform, type HostPlatform } from "../platforms/index.js";
 import {
   type RegisteredHost,
   registerHost as registerHostWithAmika,
   setHostSecret as setHostSecretInAmika,
 } from "./amika-api.js";
-import { ensureAmikad } from "./amikad-install.js";
-import { daemonPaths } from "./daemon.js";
+import { amikadBinary } from "./amikad-install.js";
+import { daemonPaths, hostdDataDir } from "./daemon.js";
+import { askYesNo, chooseRuntimes } from "./runtime-choice.js";
+import {
+  checkBareMetal,
+  planInstalls,
+  runInstalls,
+  type RuntimeInstallDeps,
+} from "./runtime-install.js";
+import { fileMachineIndex } from "./runtime-router.js";
+import {
+  refuseTurningOffWithRigs,
+  updateRuntimes,
+  type RuntimeChange,
+} from "./runtime-update.js";
 import {
   ConfigError,
   ENV_NAMES,
@@ -29,18 +43,16 @@ import {
   type HostSize,
   type SecretStoreKind,
 } from "./config.js";
-import { presetImages } from "./runtimes.js";
+import { presetImages, type RuntimeName } from "./runtimes.js";
 import { tomlKey, upgradeConfigFile } from "./config-upgrade.js";
 import { isValidApiKey, type Secrets } from "./credentials.js";
 import { writePrivateFile } from "./private-file.js";
 import type { Prompt } from "./prompt.js";
-import {
-  describeStrictModesViolation,
-  strictModesViolation,
-  type StrictModesViolation,
-} from "./strict-modes.js";
 
-export interface SetupDeps {
+export interface SetupDeps extends Omit<
+  RuntimeInstallDeps,
+  "env" | "out" | "platform"
+> {
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
   err: (line: string) => void;
@@ -64,22 +76,12 @@ export interface SetupDeps {
   platform?: HostPlatform;
   /** The account a bare-metal rig's SSH sessions log in as. */
   sshUser?: () => string;
-  /**
-   * Make sure the amikad the `bare_metal` runtime runs is installed and
-   * return its path; defaults to `ensureAmikad`.
-   */
-  installAmikad?: typeof ensureAmikad;
-  /**
-   * The directory above or at `dir` that sshd's StrictModes refuses, if any;
-   * defaults to checking this machine as the running account.
-   */
-  strictModesViolation?: (dir: string) => StrictModesViolation | undefined;
 }
 
 /**
  * The sizes and preset images a config written from scratch gets, so a new
- * host can run rigs right away. They match `config.example.toml`, which the
- * installer seeds (`setup.test.ts` checks).
+ * host can run rigs right away. They match `config.example.toml`
+ * (`setup.test.ts` checks).
  */
 // tiny and small have 20 GiB disks, not the 10 and 16 GiB they had, because
 // smolvm caches an image only for a disk of at least its 20 GiB template
@@ -101,12 +103,18 @@ export const DEFAULT_PRESET_IMAGES: Record<string, string> = {
 
 /**
  * Run setup. With `fromUp`, `up` called it because settings were missing, so
- * it does not tell the operator to run `up` next.
+ * it does not tell the operator to run `up` next. `runtimes` sets those
+ * runtimes on or off without asking (`setup --non-interactive --enable`);
+ * setup asks about each other one this machine can run.
  */
 export async function runSetup(
-  deps: SetupDeps,
-  { fromUp = false }: { fromUp?: boolean } = {},
+  operatorDeps: SetupDeps,
+  {
+    fromUp = false,
+    runtimes: givenRuntimes,
+  }: { fromUp?: boolean; runtimes?: RuntimeChange } = {},
 ): Promise<void> {
+  const { deps, nextStep } = withSteps(operatorDeps);
   // An old file's tables are rewritten first, so setup reads it, and writes
   // it back in the current format.
   const loaded = (deps.loadConfigFile ?? loadConfigFileFromDisk)(deps.env);
@@ -137,6 +145,7 @@ export async function runSetup(
       `Changing the hostname registers a new host in Amika on the next \`amika-hostd up\`; delete ${saved.hostname} in the Amika dashboard if you no longer need it.`,
     );
   }
+  nextStep();
 
   const secretHome = keychainSecret?.description ?? configPath;
   const secretFromEnv = envName(deps.env, "secretKey");
@@ -187,8 +196,7 @@ export async function runSetup(
     );
   } else {
     // Setup marks the file when it stores the secret key in the keychain
-    // (`secret_store = "keychain"`; the installer's seeded hostname is no
-    // sign of that). With the mark, the key should be there; it may be
+    // (`secret_store = "keychain"`). With the mark, the key should be there; it may be
     // there but locked, and not every keyring can say so (a locked KeePassXC
     // database hides its items), so ask before replacing it.
     if (
@@ -216,13 +224,52 @@ export async function runSetup(
     }
   }
 
+  nextStep();
   const apiKey = await askApiKey(deps, effective.apiUrl);
+  nextStep();
 
-  // Runtimes are turned on and off with `capabilities update`; setup only
-  // checks the ones that are on. Before anything is stored, so a machine
-  // that cannot be a rig is refused with nothing changed.
-  const runtimesOn = saved.runtimes.runtimes;
-  if (runtimesOn.bare_metal) await prepareBareMetal(saved, deps);
+  // Which runtimes run, of those this machine can: each defaults to what the
+  // file says, so a rerun that answers nothing changes nothing.
+  const platform = deps.platform ?? currentHostPlatform();
+  const wasOn = new Set(Object.keys(saved.runtimes.runtimes) as RuntimeName[]);
+  // A config that names no runtime has smol on by default. Where smol cannot
+  // run (no engine for this machine), that default is turned off, not
+  // refused: the operator never chose it.
+  const given = givenRuntimes ?? { enable: [], disable: [] };
+  const smolByDefault = !/^\s*\[\s*runtimes\./m.test(file?.contents ?? "");
+  const askRuntime = askYesNo(deps.prompt);
+  const runtimeChange = await chooseRuntimes(
+    platform.runtimes(),
+    wasOn,
+    async (question, current) => {
+      const answer = await askRuntime(question, current);
+      nextStep();
+      return answer;
+    },
+    smolByDefault &&
+      !platform.runtimes().includes("smol") &&
+      !given.enable.includes("smol") &&
+      !given.disable.includes("smol")
+      ? { ...given, disable: [...given.disable, "smol"] }
+      : given,
+  );
+  const runtimesOn = new Set(wasOn);
+  for (const name of runtimeChange.enable) runtimesOn.add(name);
+  for (const name of runtimeChange.disable) runtimesOn.delete(name);
+  if (runtimeChange.disable.length > 0) {
+    refuseTurningOffWithRigs(
+      runtimeChange.disable,
+      fileMachineIndex(daemonPaths(deps.env).machineIndexFile).entries(),
+    );
+  }
+  // Before anything is stored, so a machine that cannot run a runtime, or
+  // an install that fails, is refused with nothing changed.
+  const installs = planInstalls(runtimesOn, saved, { ...deps, platform });
+  for (const warning of installs.warnings) {
+    deps.err(`amika-hostd: warning: ${warning}`);
+  }
+  await runInstalls(installs);
+  if (runtimesOn.has("bare_metal")) describeBareMetal(saved, platform, deps);
 
   // The file names the store setup used whenever the file alone (its own
   // setting, else the default) would choose another, so a store chosen from
@@ -235,20 +282,26 @@ export async function runSetup(
       ? saved.secretStore
       : undefined;
   const render = (secret: string) =>
-    renderConfig(file?.contents, {
-      hostname,
-      secretStore:
-        store === "keychain" || saved.secretStore !== store ? store : undefined,
-      // In the keychain, the file keeps no secret key at all.
-      secretKey: keychainSecret ? undefined : secret,
-      // A config written from scratch always gets them, even when a secret
-      // survived in the keychain (the file was deleted, say). Only smol
-      // uses them.
-      addDefaults:
-        runtimesOn.smol !== undefined &&
-        (file === undefined || firstRun) &&
-        Object.keys(saved.sizes).length === 0,
-    });
+    updateRuntimes(
+      renderConfig(file?.contents, {
+        hostname,
+        secretStore:
+          store === "keychain" || saved.secretStore !== store
+            ? store
+            : undefined,
+        // In the keychain, the file keeps no secret key at all.
+        secretKey: keychainSecret ? undefined : secret,
+        // A config written from scratch always gets them, even when a secret
+        // survived in the keychain (the file was deleted, say). Only smol
+        // uses them.
+        addDefaults:
+          runtimesOn.has("smol") &&
+          (file === undefined || firstRun) &&
+          Object.keys(saved.sizes).length === 0,
+      }),
+      runtimeChange,
+      path.join(hostdDataDir(deps.env), "lume"),
+    ).contents;
   const contents = render(secretKey);
   // Check the result parses before anything changes, here or in Amika.
   const written = resolveConfig({ file: { path: configPath, contents } });
@@ -361,9 +414,16 @@ export async function runSetup(
   }
   deps.out(`Edit ${configPath} to change these settings.`);
   deps.out(
-    "Turn runtimes on or off with `amika-hostd capabilities update --enable <runtime>` (smol, lume, bare_metal).",
+    "Turn runtimes on or off later with `amika-hostd capabilities update` (smol, lume, bare_metal).",
   );
   warnAboutEnvironment(deps, secretHome);
+  if (written.runtimes.runtimes.lume) {
+    // Not here: the download and build would hold setup up for half an
+    // hour. The daemon does it in the background, as it pre-pulls images.
+    deps.out(
+      "Lume rigs boot a macOS image this Mac builds once. amika-hostd builds it in the background when it starts, and refuses macOS rigs until it is done.",
+    );
+  }
   // `up` runs setup only with the daemon stopped.
   if (replaced !== undefined && !fromUp) deps.out(RESTART);
   deps.out("");
@@ -373,57 +433,14 @@ export async function runSetup(
   }
 }
 
-/**
- * What the `bare_metal` runtime needs: an OS that runs it, an `sshd` binary
- * for amikad to run, and a state directory sshd's StrictModes accepts.
- * Returns the `sshd` found. Run before anything changes, by setup and by
- * `capabilities update`, so a machine that cannot be a rig is refused with
- * nothing changed.
- */
-export function checkBareMetal(
-  deps: Pick<SetupDeps, "env" | "platform" | "strictModesViolation">,
-): string {
-  const platform = deps.platform ?? currentHostPlatform();
-  if (!platform.runtimes().includes("bare_metal")) {
-    throw new ConfigError(
-      `amika-hostd cannot make this machine a rig on ${platform.name}; nothing was changed`,
-    );
-  }
-  const sshd = platform.findSshd();
-  if (sshd === undefined) {
-    throw new ConfigError(
-      `The bare_metal runtime needs an sshd binary, and none was found: ${platform.sshdInstallHint}. Then try again; nothing was changed.`,
-    );
-  }
-  const { amikadStateDir } = daemonPaths(deps.env);
-  const violation = (
-    deps.strictModesViolation ??
-    ((dir) => strictModesViolation(dir, { uid: process.getuid?.() ?? -1 }))
-  )(amikadStateDir);
-  if (violation !== undefined) {
-    throw new ConfigError(
-      describeStrictModesViolation(violation, amikadStateDir),
-    );
-  }
-  return sshd;
-}
-
-/**
- * Check the `bare_metal` runtime (`checkBareMetal`), install amikad into
- * hostd's data directory (no system path, no `sudo`), and show what Amika
- * will be told about the machine.
- */
-async function prepareBareMetal(
+/** Show what Amika will be told about this machine as a bare-metal rig. */
+function describeBareMetal(
   config: { amikadPath?: string },
+  platform: HostPlatform,
   deps: SetupDeps,
-): Promise<void> {
-  const platform = deps.platform ?? currentHostPlatform();
-  const sshd = checkBareMetal(deps);
-  const amikad = await (deps.installAmikad ?? ensureAmikad)(config, {
-    env: deps.env,
-    platform,
-    out: deps.out,
-  });
+): void {
+  const sshd = checkBareMetal({ ...deps, platform });
+  const amikad = amikadBinary(config, deps.env);
   const { vcpus, memoryGib, diskGib, os, arch } = platform.detectResources();
   const user = (deps.sshUser ?? (() => userInfo().username))();
   deps.out(
@@ -517,6 +534,41 @@ function restoreSecret(
       ? `${error.message}; ${secretHome} has the old secret key again. If Amika's requests to this host start failing, ${again}.`
       : `${error.message}; ${secretHome} has the old secret key again, and nothing was sent to Amika.`,
   );
+}
+
+/**
+ * `deps` with a blank line between setup's steps: `nextStep` puts one before
+ * whatever comes next, a line of output or a question. The question carries
+ * it, so `setup --non-interactive`, whose questions print nothing, gets no
+ * run of blank lines.
+ */
+function withSteps(deps: SetupDeps): {
+  deps: SetupDeps;
+  nextStep: () => void;
+} {
+  let pending = false;
+  const spaced =
+    (prompt: Prompt): Prompt =>
+    (question) => {
+      const gap = pending ? "\n" : "";
+      pending = false;
+      return prompt(gap + question);
+    };
+  return {
+    deps: {
+      ...deps,
+      out: (line) => {
+        if (pending && line !== "") deps.out("");
+        pending = false;
+        deps.out(line);
+      },
+      prompt: spaced(deps.prompt),
+      promptSecret: spaced(deps.promptSecret),
+    },
+    nextStep: () => {
+      pending = true;
+    },
+  };
 }
 
 const RESTART =

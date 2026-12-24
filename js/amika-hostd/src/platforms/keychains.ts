@@ -63,7 +63,7 @@ export function macOSKeychain(run: Runner): Keychain {
   const description = "your macOS login keychain";
   const refuse = (what: string) =>
     new ConfigError(
-      `Cannot ${what} ${description}; unlock it and run \`amika-hostd setup\` again, or set \`secret_store = "file"\` to keep secrets in files`,
+      `Cannot ${what} ${description}; unlock it and run the command again, or set \`secret_store = "file"\` to keep secrets in files`,
     );
   let loginKeychain: string | undefined;
   /** The login keychain's path, as `security login-keychain` prints it. */
@@ -159,9 +159,17 @@ export function secretServiceKeychain(run: Runner): Keychain {
         `secret-tool is not installed, so amika-hostd cannot use ${description}; install it (libsecret-tools, or libsecret) if this session has a desktop keyring, or ${files}`,
       );
     }
+    // The keyring daemon waits for the operator to unlock it, in a prompt
+    // that may open behind the terminal (a separate window under WSLg), so
+    // the time runs out with no sign of why.
+    if (code === "ETIMEDOUT") {
+      throw new ConfigError(
+        `secret-tool did not answer within ${KEYCHAIN_TIMEOUT_MS / 1000} seconds, so amika-hostd cannot use ${description}. It may have been waiting for a password prompt to unlock the keyring, which can open behind other windows: run the command again and answer the prompt, or ${files}`,
+      );
+    }
     if (result.error || result.signal) {
       throw new ConfigError(
-        `secret-tool did not finish (${result.signal ?? code}), so amika-hostd cannot use ${description}; answer or dismiss any keyring prompt and run \`amika-hostd setup\` again, or ${files}`,
+        `secret-tool did not finish (${result.signal ?? code}), so amika-hostd cannot use ${description}; answer or dismiss any keyring prompt and run the command again, or ${files}`,
       );
     }
     // A session bus with no keyring daemon on it, as over SSH to a server.
@@ -176,7 +184,7 @@ export function secretServiceKeychain(run: Runner): Keychain {
   };
   const refuse = (what: string, result: RunResult) =>
     new ConfigError(
-      `Cannot ${what} ${description} (${detail(result)}); unlock it and run \`amika-hostd setup\` again, or ${files}`,
+      `Cannot ${what} ${description} (${detail(result)}); unlock it and run the command again, or ${files}`,
     );
   /**
    * Whether an item exists, locked or not. `search --all` lists locked items
@@ -204,7 +212,7 @@ export function secretServiceKeychain(run: Runner): Keychain {
       // the secret key, so check that nothing is there.
       if (!exists(name)) return undefined;
       throw new ConfigError(
-        `The ${LABELS[name]} is in ${description}, but it is locked; unlock it and run \`amika-hostd setup\` again, or ${files}`,
+        `The ${LABELS[name]} is in ${description}, but it is locked; unlock it and run the command again, or ${files}`,
       );
     },
     set(name, value) {
@@ -219,14 +227,14 @@ export function secretServiceKeychain(run: Runner): Keychain {
       const stored = this.get(name);
       if (stored === undefined) {
         throw new ConfigError(
-          `Stored the ${LABELS[name]} in ${description}, but cannot find it there; run \`amika-hostd setup\` again, or ${files}`,
+          `Stored the ${LABELS[name]} in ${description}, but cannot find it there; run the command again, or ${files}`,
         );
       }
       // `lookup` returns the first match across the keyring's collections,
       // which can be an older item outside the one `store` wrote to.
       if (stored !== value) {
         throw new ConfigError(
-          `Another ${LABELS[name]} in ${description} shadows the one just stored; delete the stale one (see \`secret-tool search --all service ${SERVICE} account ${name}\`) and run \`amika-hostd setup\` again, or ${files}`,
+          `Another ${LABELS[name]} in ${description} shadows the one just stored; delete the stale one (see \`secret-tool search --all service ${SERVICE} account ${name}\`) and run the command again, or ${files}`,
         );
       }
     },

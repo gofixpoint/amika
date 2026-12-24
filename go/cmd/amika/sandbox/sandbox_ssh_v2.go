@@ -180,6 +180,7 @@ name or ID, or name=<name> / id=<id> (see "amika rig --help").
   vscode   launch VS Code connected to the rig
   claude   register the rig as a Claude Desktop SSH environment
   codex    expose the rig to Codex as an SSH connection
+  orca     open Orca and print how to connect to the rig over SSH
   paseo    print instructions for adding the rig as a Paseo SSH host
   herdr    add the rig to Herdr as a remote machine
 
@@ -192,6 +193,7 @@ Examples:
   amika rig open my-rig --app=vscode
   amika rig open my-rig --app=claude
   amika rig open my-rig --app=codex
+  amika rig open my-rig --app=orca
   amika rig open my-rig --app=paseo
   amika rig open my-rig --app=herdr
   amika rig code my-rig --editor=vscode`,
@@ -295,12 +297,29 @@ func resolveSandboxV2SSHAlias(client sshV2Client, paths basedir.Paths, ref rigre
 	if sandbox.RepoName != nil {
 		repoName = *sandbox.RepoName
 	}
+	sshUser, err := sessionHostUser(paths, alias)
+	if err != nil {
+		return sandboxSSHAlias{}, fmt.Errorf("read SSH login user: %w", err)
+	}
 	return sandboxSSHAlias{
 		alias:       alias,
 		sandboxName: sandbox.Name,
 		repoName:    repoName,
 		bareMetal:   sandbox.IsBareMetal(),
+		agentCWD:    deref(sandbox.AgentCWD),
+		sshUser:     sshUser,
 	}, nil
+}
+
+// sessionHostUser reads the login account that prepareSessionTarget recorded
+// for alias from the SSH session it opened. A seam so tests can stand in for
+// a session that reported an account.
+var sessionHostUser = func(paths basedir.Paths, alias string) (string, error) {
+	state, err := ssh.LoadState(paths)
+	if err != nil {
+		return "", err
+	}
+	return state.SessionHostUser(alias), nil
 }
 
 // connectSandbox opens an interactive shell using the same transport as rig ssh.

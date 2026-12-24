@@ -71,25 +71,38 @@ restart, so rigs keep running and the tunnel and SSH sessions stay up
 
 `amika-hostd capabilities update --enable|--disable <runtime>` changes
 `[runtimes.*]` in `config.toml` and nothing else
-(`src/internal/runtime-update.ts`):
+(`src/internal/runtime-update.ts`). With no runtime named it asks about each
+one this machine can run, as setup does
+(`src/internal/runtime-choice.ts`);
+without a terminal it then exits with an error naming the flags.
 
 1. It prints the plan. Turning on Lume adds `storage_dir` (in hostd's data
-   directory) and, unless a preset already uses Lume, the `macos-coder`
+   directory); unless the file has Lume sizes, the sizes `macos-small`,
+   `macos-medium` and `macos-large` (`MACOS_SIZES`); and, unless a preset
+   already uses Lume, the `macos-coder`
    preset with template `amika-macos-coder`. With no `[runtimes]` table it
-   also lists smol, so smol stays on.
-2. It installs Lume `0.6.1` with Lume's own installer, into `~/.local/bin`
-   with no `sudo`, only when Lume is turned on and not found. Turning on
-   `bare_metal` first checks the machine as setup does (an `sshd` binary,
-   and sshd's StrictModes on amikad's state directory), and refuses with
-   nothing changed; then it installs amikad into hostd's data directory.
+   also lists smol, so smol stays on. When Lume is asked for, each template
+   a Lume preset boots that Lume does not have is a step of its own, with
+   what building it costs (`MACOS_IMAGE_COST`), even when Lume is already
+   on. The daemon builds it in the background
+   ([Building the template](runtime.md#building-the-template)); this command
+   does not wait for it.
+2. It installs what each runtime it turns on, or asked about, needs
+   (`src/internal/runtime-install.ts`, as setup does: see
+   [Runtimes](setup-and-secrets.md#runtimes)). A machine check that fails
+   refuses before the plan is shown, with nothing changed. The plan lists
+   each install, and the JSON plan lists the machine's warnings.
 3. It writes the file, and reloads a running daemon as `reload` does,
-   which then sends Amika the new capabilities.
+   which then sends Amika the new capabilities. With a template to build it
+   reloads a running daemon even when the file does not change, since a
+   reload starts the build.
 
 It refuses to turn off a runtime with rigs, as recorded in `machines.json`.
 `--dry-run` prints the plan and changes nothing; `--yes` applies it without
 asking; with no terminal and neither flag, it exits with an error naming
 both. `--json` prints the plan and result as JSON. A second run with the
-same flags makes no change. `setup` never installs Lume.
+same flags makes no change. Setup installs and builds the same things for
+the runtimes it turns on.
 
 ## Registration
 
@@ -177,3 +190,34 @@ start while it names a live daemon. The daemon sets `process.title` to
 treated as stale, since the pidfile outlives reboots and pids are reused. An
 empty `--host` is rejected, since it would bind every interface. Stop a
 background daemon with `amika-hostd down`.
+
+### Starting an enrolled tunnel host without an API key
+
+A tunnel host that has registered and enrolled once can start again after a
+reboot or a crash with no API key. This matters where the person running
+the host has only short-lived credentials, such as end-users whose tokens
+expire within 24 hours: hostd never stores such a token, so without this a
+rebooted machine stays offline until someone supplies a fresh one.
+
+When no API key is set (`AMIKA_API_KEY`, `AMIKA_HOSTD_API_KEY` or the secret
+store) and the config says `transport = "tunnel"`, `up` looks for what the
+last enrolment left: `tunnel-enrolment.json` beside the config, and the
+attachment credential in the configured secret store (read from that store
+only). With both, it skips registration and enrolment, runs the same local
+steps as always (runtime checks, the installs the daemon uses), and starts
+the daemon with the same IPC handover of the secret key and attachment
+credential. It does not run interactive setup, even at a terminal. It
+prints that the host started from its stored enrolment, and that config
+changes (sizes, runtimes, transport) were not sent to Amika; the next `up`
+with an API key sends them.
+
+Nothing new is trusted to the host for this: the attachment credential is
+the one the daemon dials with anyway. The gateway checks it with Amika on
+attach and again as each lease runs down, so a deleted host, a rotated
+credential, or a disabled owning end-user is refused and loses its route.
+A refused dial fails `up`, as it does after a registration.
+
+With an API key set, `up` registers and enrols as described above. A
+listening host, and a tunnel host with no enrolment record or no attachment
+credential, still need a key, and fail with the same
+`Missing required configuration` error as before.

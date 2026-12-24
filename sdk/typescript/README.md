@@ -61,8 +61,10 @@ Rigs run on Amika Cloud unless you pass `hostId`, the ID of one of your
 organization's own hosts (bring-your-own compute), to place the rig there.
 The SDK cannot list hosts yet: `amika host get <hostname>` prints a host's ID
 and its sizes. With `hostId` set, `size` names one of that host's own sizes,
-and the server rejects `provider`, `snapshot`, `autoStopInterval`, and
-`autoDeleteInterval`.
+and `snapshot` must name a snapshot taken on that host. The server rejects
+`provider`, and an `autoStopInterval` other than 0, because a host rig has no
+idle timer. `autoDeleteInterval` applies: Amika deletes a stopped host rig when
+the interval ends.
 
 A control plane too old to support hosts ignores `hostId` and builds the rig on
 Amika Cloud. The create response may not report the host yet, so confirm the
@@ -208,6 +210,97 @@ chat with its transcript and bound `send`, `sendStream`, and `refresh` methods.
 Chat transcripts are stored on the server and can outlive their rigs; keeping
 a chat record does not keep its rig or filesystem alive.
 
+## Cloud accounts (beta)
+
+By default a cloud rig runs in a provider account that Amika owns and pays for.
+Connect your organization's own account at a sandbox provider, and its rigs
+run on your provider quota and bill instead. Amika stores the API key and
+never returns it. Where cloud accounts are not enabled, these calls get
+`AmikaHTTPError` 404.
+
+```ts
+await client.cloudAccounts.create({
+  provider: "instabox",
+  name: "prod",
+  apiKey: process.env.INSTABOX_API_KEY!,
+  isDefault: true, // rigs that name only the provider land here
+});
+const rig = await client.rigs.create({ provider: "instabox" });
+await client.rigs.create({ provider: "instabox", cloudAccount: "prod" });
+await client.rigs.create({ cloudAccount: { ref: "cacc_123", by: "id" } });
+if (rig.cloudAccount?.name !== "prod")
+  throw new Error(`rig ${rig.name} is not in the prod account`);
+```
+
+An account reference works like a rig reference: a plain string matches the
+account's ID or name, and `{ ref, by }` pins one. The name `amika` means Amika
+Cloud. Names are unique per provider, so `get`, `update`, and `delete` take
+`{ provider }` to narrow a name. Without `cloudAccount`, a rig goes to the
+provider's default account, or to Amika Cloud when it has none.
+`rig.cloudAccount` is `{ id, name }`, or null on Amika Cloud. A control plane
+that predates cloud accounts ignores `cloudAccount`, so check it as above.
+
+## Your product's end-users (beta)
+
+If you build a product on Amika, your own users can each get their own
+hosts and rigs. Your end-user's client app never holds your organization
+API key. Your backend mints a short-lived principal token for the end-user,
+and the client app uses it. Requests with the token reach only that
+end-user's hosts and rigs.
+
+Your backend needs an organization API key with the `end-users:act-as`
+permission. An organization owner creates it.
+
+```ts
+// Your backend: mint a token for the signed-in user of your product.
+const backend = new AmikaClient({ apiKey: process.env.AMIKA_ACT_AS_KEY! });
+const { token, expiresAt } = await backend.principalTokens.mint({
+  principal: `end_user:${yourUserId}`,
+  ttlSeconds: 3600, // Default 3600; maximum 86400.
+});
+// Return { token, expiresAt } to your client app.
+```
+
+In the client app, `refreshingTokenSource` gets the next token from your
+backend before the current one expires:
+
+```ts
+import { AmikaClient, refreshingTokenSource } from "@amika/sdk";
+
+const client = new AmikaClient({
+  tokenSource: refreshingTokenSource({
+    fetchToken: async () => {
+      const res = await fetch("/api/amika-token", { method: "POST" });
+      return res.json(); // { token, expiresAt }
+    },
+  }),
+});
+const rigs = await client.rigs.list(); // Only this end-user's rigs.
+```
+
+Revoke a token at once with `backend.principalTokens.revoke(id)`.
+
+A backend can also act as an end-user directly, with no token.
+`client.actAs(principal)` returns a new client that sends the
+`Amika-As-Principal` header on each request. It needs the same
+`end-users:act-as` key. The `actAs` option of `new AmikaClient` does the
+same.
+
+```ts
+const asUser = backend.actAs(`end_user:${yourUserId}`);
+const rig = await asUser.rigs.create({ repoUrl }); // Owned by that end-user.
+```
+
+Each rig and snapshot has an `owner`: `{ kind: "org" }` or
+`{ kind: "end_user", externalId }`. An organization caller's lists give only
+the organization's own rigs and snapshots by default. Pass `owner` to see
+the end-users' too:
+
+```ts
+const all = await backend.rigs.list({ owner: "any" }); // Or "end_user".
+const snaps = await backend.snapshots.list({ owner: "end_user" });
+```
+
 ## Snapshots
 
 A snapshot captures a rig's filesystem for later rig creation. Capture returns
@@ -233,6 +326,41 @@ removes Amika-injected secrets, captures the cleaned filesystem, and deletes the
 source rig. `client.snapshots.previewScrub(rig)` previews affected paths and
 environment names without returning secret values. Snapshot failures and
 expired waits throw `AmikaError`; HTTP failures throw `AmikaHTTPError`.
+
+## Cron jobs (beta)
+
+A job runs an ordered list of commands on one rig on a cron schedule, such as a
+nightly dependency audit. Each time a slot comes due, the job gets a job run,
+which executes the steps one at a time and stops at the first one that fails.
+Jobs are in beta: an organization without them gets `AmikaHTTPError` 404.
+
+```ts
+await client.jobs.create({
+  name: "nightly-audit",
+  trigger: { kind: "cron", schedule: "0 9 * * 1-5", timezone: "Europe/Warsaw" },
+  steps: [
+    {
+      rigCreate: { name: "audit", repoUrl: "https://github.com/org/repo" },
+      command: "pnpm install --frozen-lockfile",
+      timeoutMs: 600_000,
+    },
+    { command: "pnpm audit --prod", timeoutMs: 1_800_000 },
+  ],
+  rigStatusOnFinish: "deleted",
+});
+const run = await client.jobRuns.create("nightly-audit"); // run it now
+const { items } = await client.jobRuns.list({ job: "nightly-audit" });
+await client.jobRuns.cancel(run.id); // stop it
+```
+
+Step 0 names the rig with `rig` (a `RigRef`) or `rigCreate`; later steps run on
+the same rig. `rigCreate.name` is a prefix: each job run creates its own rig.
+`jobs.pause(job)` and `jobs.resume(job)` stop and restart the schedule, and
+`jobs.update(job, changes)` replaces only the fields you pass. `jobs.create`
+sends an `Idempotency-Key`; pass `{ idempotencyKey }` and reuse it on a retry,
+so the retry returns the first job instead of failing on its taken name.
+`jobRuns.cancel(id)` stops a pending or running job run. A running one ends
+`cancelled` after its current step stops, so poll `jobRuns.get(id)` to see it end.
 
 ## Configuration
 

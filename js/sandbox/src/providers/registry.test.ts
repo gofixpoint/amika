@@ -25,6 +25,11 @@ const DEPS: SandboxProviderDeps = {
   e2b: { apiKey: "k" },
   freestyle: { apiKey: "k" },
   vercel: { apiKey: "k", teamId: "t", projectId: "p" },
+  instabox: { apiKey: "k" },
+  boxd: { apiKey: "k" },
+  orble: { apiKey: "k" },
+  runtime: { apiKey: "k" },
+  boat: { apiKey: "k" },
   smol: {},
   lume: { storageDir: "/vms", stateDir: "/state" },
   amikaHostd: { secretKey: "s" },
@@ -56,6 +61,11 @@ describe("createSandboxProvider construction", () => {
     e2b: "e2b",
     freestyle: "freestyle",
     vercel: "vercel",
+    instabox: "instabox",
+    boxd: "boxd",
+    orble: "orble",
+    boat: "boat",
+    runtime: "runtime",
     smol: "smol",
     lume: "lume",
     "amika-hostd": "amikaHostd",
@@ -105,7 +115,13 @@ describe("createSandboxProvider construction", () => {
   });
 
   it("gives the three real providers the full capability set", () => {
-    for (const name of ["daytona", "e2b", "freestyle", "vercel"] as const) {
+    for (const name of [
+      "daytona",
+      "e2b",
+      "freestyle",
+      "vercel",
+      "instabox",
+    ] as const) {
       const p = createSandboxProvider(name, DEPS);
       expect(p.capabilities.lifecycle, name).toBe(true);
       expect(p.capabilities.exec, name).toBe(true);

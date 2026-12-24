@@ -23,6 +23,16 @@ import type { DaytonaConfig } from "./daytona/config";
 import type { E2bConfig } from "./e2b/config";
 import type { FreestyleConfig } from "./freestyle/config";
 import type { VercelConfig } from "./vercel/config";
+import type { InstaboxConfig } from "./instabox/config";
+import instaboxProvider, { openInstaboxAdapter } from "./instabox/provider";
+import type { BoxdConfig } from "./boxd/config";
+import boxdProvider, { openBoxdAdapter } from "./boxd/provider";
+import type { OrbleConfig } from "./orble/config";
+import orbleProvider, { openOrbleAdapter } from "./orble/provider";
+import type { RuntimeConfig } from "./runtime/config";
+import runtimeProvider, { openRuntimeAdapter } from "./runtime/provider";
+import type { BoatConfig } from "./boat/config";
+import boatProvider, { openBoatAdapter } from "./boat/provider";
 import type { SimulateConfig } from "./simulate/config";
 import simulateProvider, { openSimulateAdapter } from "./simulate/provider";
 import type { SandboxProvider, SnapshotIdResolver } from "./provider";
@@ -54,6 +64,16 @@ export interface SandboxProviderDeps {
   e2b: E2bConfig | null;
   freestyle: FreestyleConfig | null;
   vercel: VercelConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  instabox?: InstaboxConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  boxd?: BoxdConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  runtime?: RuntimeConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  orble?: OrbleConfig | null;
+  /** Absent means the same as `null`: not configured. */
+  boat?: BoatConfig | null;
   smol: SmolConfig | null;
   /** Absent means the same as `null`: not configured. */
   lume?: LumeConfig | null;
@@ -97,6 +117,16 @@ const LUME_HINT =
   "Lume provider is not configured (set LUME_ENABLED=true, LUME_STORAGE_DIR, and LUME_STATE_DIR)";
 const E2B_HINT =
   "E2B provider is not configured (set E2B_ENABLED=true and E2B_API_KEY)";
+const INSTABOX_HINT =
+  "Instabox provider is not configured (set INSTABOX_ENABLED=true and INSTABOX_API_KEY)";
+const BOXD_HINT =
+  "Boxd provider is not configured (set BOXD_ENABLED=true and its credentials)";
+const ORBLE_HINT =
+  "Orble provider is not configured (set ORBLE_ENABLED=true and its credentials)";
+const BOAT_HINT =
+  "Boat provider is not configured (set BOAT_ENABLED=true and its credentials)";
+const RUNTIME_HINT =
+  "Runtime provider is not configured (set RUNTIME_ENABLED=true and its credentials)";
 const SIMULATE_HINT =
   "Simulate provider is not configured (set SIMULATE_ENABLED=true)";
 
@@ -163,6 +193,50 @@ const PROVIDERS = {
       }),
     openAdapter: (deps, id) =>
       openVercelAdapter(requireConfig(deps.vercel, VERCEL_HINT), id),
+  },
+  instabox: {
+    create: (deps) =>
+      instaboxProvider(requireConfig(deps.instabox ?? null, INSTABOX_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openInstaboxAdapter(
+          requireConfig(deps.instabox ?? null, INSTABOX_HINT),
+          id,
+        ),
+      ),
+  },
+  boxd: {
+    create: (deps) => boxdProvider(requireConfig(deps.boxd ?? null, BOXD_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openBoxdAdapter(requireConfig(deps.boxd ?? null, BOXD_HINT), id),
+      ),
+  },
+  orble: {
+    create: (deps) =>
+      orbleProvider(requireConfig(deps.orble ?? null, ORBLE_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openOrbleAdapter(requireConfig(deps.orble ?? null, ORBLE_HINT), id),
+      ),
+  },
+  boat: {
+    create: (deps) => boatProvider(requireConfig(deps.boat ?? null, BOAT_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openBoatAdapter(requireConfig(deps.boat ?? null, BOAT_HINT), id),
+      ),
+  },
+  runtime: {
+    create: (deps) =>
+      runtimeProvider(requireConfig(deps.runtime ?? null, RUNTIME_HINT)),
+    openAdapter: (deps, id) =>
+      Promise.resolve(
+        openRuntimeAdapter(
+          requireConfig(deps.runtime ?? null, RUNTIME_HINT),
+          id,
+        ),
+      ),
   },
   simulate: {
     create: (deps) =>

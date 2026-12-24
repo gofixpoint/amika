@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/gofixpoint/amika/go/internal/amikad/platform"
 	"github.com/gofixpoint/amika/go/internal/amikad/state"
 	"github.com/gofixpoint/amika/go/internal/constants"
 	"golang.org/x/crypto/ssh"
@@ -134,6 +136,8 @@ func TestSetupCreatesLoopbackPolicyAndIsIdempotent(t *testing.T) {
 		"GatewayPorts no",
 		"X11Forwarding no",
 		"PermitTunnel no",
+		// A VM rig image has no en_US.UTF-8, so the client's locale is not used.
+		"SetEnv LANG=C.UTF-8",
 	} {
 		if !strings.Contains(string(config), directive+"\n") {
 			t.Fatalf("config missing %q:\n%s", directive, config)
@@ -315,6 +319,38 @@ func TestManagedPortIsOffSystemSSHAndMatchesTheDialTarget(t *testing.T) {
 	}
 }
 
+func TestManagedSSHDClosesSessionsWhoseClientStopsAnswering(t *testing.T) {
+	skipUnlessSecureWrites(t)
+	binary, err := platform.FindSSHD(platform.Current())
+	if err != nil {
+		t.Skipf("sshd not installed: %v", err)
+	}
+	if os.Geteuid() == 0 {
+		// A root sshd also checks the system privilege-separation user and
+		// directory, which a test machine does not always have.
+		t.Skip("sshd -T as root depends on system privilege-separation state")
+	}
+	manager, paths, _, _ := testManager(t)
+	if err := manager.Setup(context.Background(), SetupOptions{}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	// Ask the real sshd for the settings it applies from the managed
+	// config. The client gets 4 probes, 15 s apart, before sshd closes the
+	// session.
+	output, err := exec.Command(binary, "-T", "-f", paths.Config).CombinedOutput()
+	if err != nil {
+		t.Fatalf("sshd -T: %v\n%s", err, output)
+	}
+	// Linux's sshd prints keywords in lower case; macOS's in mixed case.
+	effective := "\n" + strings.ToLower(string(output))
+	for _, setting := range []string{"clientaliveinterval 15", "clientalivecountmax 4"} {
+		if !strings.Contains(effective, "\n"+setting+"\n") {
+			t.Fatalf("sshd does not apply %q:\n%s", setting, output)
+		}
+	}
+}
+
 // skipUnlessSecureWrites skips tests that write sensitive files through
 // state.OSFiles, which fails closed off Linux and macOS because its
 // no-symlink fd-relative writes exist only there (see platform/other.go).
@@ -322,5 +358,39 @@ func skipUnlessSecureWrites(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("amikad sensitive writes require Linux or macOS")
+	}
+}
+
+func TestRenderConfigTurnsOffAgentForwardingForAnEndUserRig(t *testing.T) {
+	paths := UserPaths(t.TempDir(), "amika", constants.ManagedSSHDPort)
+	if config := RenderConfig(paths); !strings.Contains(config, "AllowAgentForwarding yes\n") {
+		t.Fatalf("forwarding should stay on by default:\n%s", config)
+	}
+	paths.NoAgentForwarding = true
+	config := RenderConfig(paths)
+	if !strings.Contains(config, "AllowAgentForwarding no\n") {
+		t.Fatalf("config does not turn off agent forwarding:\n%s", config)
+	}
+	if strings.Contains(config, "AllowAgentForwarding yes") {
+		t.Fatalf("config still allows agent forwarding:\n%s", config)
+	}
+	// Port forwarding and the terminal still work on an end-user's rig.
+	if !strings.Contains(config, "AllowTcpForwarding local\n") {
+		t.Fatalf("config lost local port forwarding:\n%s", config)
+	}
+}
+
+func TestSetupNoAgentForwardingOptionTurnsItOff(t *testing.T) {
+	skipUnlessSecureWrites(t)
+	manager, paths, _, _ := testManager(t)
+	if err := manager.Setup(context.Background(), SetupOptions{NoAgentForwarding: true}); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	config, err := os.ReadFile(paths.Config)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if !strings.Contains(string(config), "AllowAgentForwarding no\n") {
+		t.Fatalf("config does not turn off agent forwarding:\n%s", config)
 	}
 }

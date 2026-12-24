@@ -13,6 +13,11 @@ export const SANDBOX_PROVIDER_NAMES = [
   "e2b",
   "freestyle",
   "vercel",
+  "instabox",
+  "boxd",
+  "orble",
+  "runtime",
+  "boat",
   "smol",
   "lume",
   "amika-hostd",
@@ -38,6 +43,14 @@ export interface SandboxService {
    * with no authored scheme (e.g. the built-in coding-agent entry).
    */
   urlScheme?: "http" | "https";
+  /**
+   * The service authenticates every request itself (amikad checks its
+   * connect token), so a provider that gates its URLs with a token of its
+   * own serves this one without one where it can. Its URL then carries no
+   * provider token, as clients that cannot send one need. Absent means
+   * false.
+   */
+  authenticatesItself?: boolean;
 }
 
 /**

@@ -65,19 +65,23 @@ type Paths struct {
 	// truth for the loopback address: the rendered config listens on it and
 	// the no-relay bridge dials it, so the two can never drift apart.
 	Port int
+	// TerminfoDirectory receives the bundled terminfo entries, and sessions
+	// search it before the system database (TERMINFO_DIRS). Empty installs
+	// none: root mode serves rigs whose image ships the entries itself.
+	TerminfoDirectory string
+	// NoAgentForwarding renders AllowAgentForwarding no. The control plane
+	// sets it on a rig that one of an org's end-users owns: a forwarded agent
+	// socket on a rig is a key that anyone with a shell on the rig can use.
+	// amikad.ResolveLayout sets it from the environment;
+	// SetupOptions.NoAgentForwarding also sets it.
+	NoAgentForwarding bool
 }
 
-// EnvManagedUser overrides the account whose UID/GID own the managed sshd's
-// authorized_keys file, and whose home directory it lives under. Empty (the
-// default) uses "amika". This is a single-user override, not multi-user
-// support: everything under DefaultPaths still assumes exactly one managed
-// account.
-const EnvManagedUser = "AMIKA_SSHD_USER"
-
 // DefaultPaths returns the production (root mode) paths owned by amikad, for
-// the managed user named by EnvManagedUser (default "amika").
-func DefaultPaths() Paths {
-	username := os.Getenv(EnvManagedUser)
+// the managed account username. Empty uses "amika". This is a single-user
+// override, not multi-user support: everything here still assumes exactly
+// one managed account.
+func DefaultPaths(username string) Paths {
 	if username == "" {
 		username = "amika"
 	}
@@ -118,12 +122,16 @@ func UserPaths(stateDirectory, username string, port int) Paths {
 		AllowUser:         username,
 		Unprivileged:      true,
 		Port:              port,
+		TerminfoDirectory: filepath.Join(stateDirectory, "terminfo"),
 	}
 }
 
 // SetupOptions controls replacement of existing non-managed state.
 type SetupOptions struct {
 	ForceOverwrite bool
+	// NoAgentForwarding turns off SSH agent forwarding, also when the paths
+	// leave it on.
+	NoAgentForwarding bool
 }
 
 // GeneratedHostKey holds one in-memory Ed25519 OpenSSH host keypair.
@@ -207,7 +215,9 @@ func (m *Manager) Setup(ctx context.Context, options SetupOptions) error {
 		}
 	}
 
-	desiredConfig := []byte(RenderConfig(m.paths))
+	paths := m.paths
+	paths.NoAgentForwarding = paths.NoAgentForwarding || options.NoAgentForwarding
+	desiredConfig := []byte(RenderConfig(paths))
 	existingConfig, err := m.files.ReadFile(m.paths.Config)
 	switch {
 	case err == nil && bytes.Equal(existingConfig, desiredConfig):
@@ -217,6 +227,11 @@ func (m *Manager) Setup(ctx context.Context, options SetupOptions) error {
 		return err
 	default:
 		if err := m.files.WriteFileAtomic(m.paths.Config, desiredConfig, 0o600); err != nil {
+			return err
+		}
+	}
+	if m.paths.TerminfoDirectory != "" {
+		if err := installTerminfo(m.files, m.paths.TerminfoDirectory); err != nil {
 			return err
 		}
 	}
@@ -456,6 +471,9 @@ func validatePaths(paths Paths) error {
 	if paths.RuntimeDirectory != "" {
 		required = append(required, paths.RuntimeDirectory)
 	}
+	if paths.TerminfoDirectory != "" {
+		required = append(required, paths.TerminfoDirectory)
+	}
 	for _, path := range required {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 			return fmt.Errorf("invalid sshd path: %w", state.ErrInvalidPath)
@@ -489,7 +507,41 @@ func ValidateAllowUser(name string) error {
 }
 
 // RenderConfig returns the complete loopback-only sshd policy.
+//
+// A leg between the client and the rig can drop without a close reaching
+// the rig. ClientAliveInterval and ClientAliveCountMax make sshd probe the
+// client end to end through the bridge and close the session after about
+// 60 s without an answer.
 func RenderConfig(paths Paths) string {
+	config := renderBaseConfig(paths)
+	if paths.Unprivileged {
+		// A bare-metal host is the user's own machine, so a session takes the
+		// locale that their client sends. Without this the session runs in the
+		// C locale: UTF-8 text renders wrongly and zsh repaints the line on
+		// every backspace.
+		config += "AcceptEnv LANG LC_*\n"
+	} else {
+		// A VM rig's image ships only C.UTF-8, so a client's en_US.UTF-8 would
+		// name a locale that does not exist: text would still render wrongly,
+		// and perl would warn. SetEnv beats what the client sends.
+		// TODO: Install more locales in the images, then accept the client's.
+		config += "SetEnv LANG=C.UTF-8\n"
+	}
+	if paths.TerminfoDirectory != "" {
+		// The trailing ":" keeps the system terminfo database on the search
+		// path after the bundled entries. The quotes keep a state directory
+		// with a space in it as one value: sshd splits an unquoted one into
+		// two and refuses the config ("Invalid environment").
+		config += fmt.Sprintf("SetEnv \"TERMINFO_DIRS=%s:\"\n", paths.TerminfoDirectory)
+	}
+	return config
+}
+
+func renderBaseConfig(paths Paths) string {
+	agentForwarding := "yes"
+	if paths.NoAgentForwarding {
+		agentForwarding = "no"
+	}
 	return fmt.Sprintf(`Port %d
 ListenAddress 127.0.0.1
 Protocol 2
@@ -504,15 +556,17 @@ KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 PermitRootLogin no
 PermitEmptyPasswords no
-AllowAgentForwarding yes
+AllowAgentForwarding %s
 AllowTcpForwarding local
 GatewayPorts no
 X11Forwarding no
 PermitTunnel no
 PermitUserEnvironment no
 UsePAM no
+ClientAliveInterval 15
+ClientAliveCountMax 4
 Subsystem sftp internal-sftp
-`, paths.Port, paths.HostPrivateKey, paths.PID, paths.AuthorizedKeys, paths.AllowUser)
+`, paths.Port, paths.HostPrivateKey, paths.PID, paths.AuthorizedKeys, paths.AllowUser, agentForwarding)
 }
 
 // Ed25519KeyGenerator creates a passwordless OpenSSH keypair in memory.

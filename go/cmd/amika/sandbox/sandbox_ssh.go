@@ -23,14 +23,14 @@ import (
 // validateEditor checks that the requested editor is supported.
 func validateEditor(editor string) error {
 	switch editor {
-	case "cursor", "vscode", "claude", "codex", "paseo", "herdr":
+	case "cursor", "vscode", "claude", "codex", "orca", "paseo", "herdr":
 		return nil
 	default:
 		return fmt.Errorf("unsupported app %q; supported apps are %q", editor, supportedEditors)
 	}
 }
 
-var supportedEditors = []string{"cursor", "vscode", "claude", "codex", "paseo", "herdr"}
+var supportedEditors = []string{"cursor", "vscode", "claude", "codex", "orca", "paseo", "herdr"}
 
 // maintainSSHHosts keeps maintenance failures from preventing an editor launch.
 func maintainSSHHosts(cmd *cobra.Command, paths basedir.Paths, client *apiclient.Client, alias string) {
@@ -42,12 +42,15 @@ func maintainSSHHosts(cmd *cobra.Command, paths basedir.Paths, client *apiclient
 // sandboxSSHAlias is the stable Amika-managed SSH alias for a sandbox plus the
 // identity needed to label and locate it, shared by every editor `sandbox open` opens.
 // bareMetal marks a rig on a bare-metal host, which has no /home/amika
-// workspace to open.
+// workspace to open. agentCWD is the API's agent_cwd, and sshUser the login
+// account the SSH session reported; either is empty when unknown.
 type sandboxSSHAlias struct {
 	alias       string
 	sandboxName string
 	repoName    string
 	bareMetal   bool
+	agentCWD    string
+	sshUser     string
 }
 
 // remotePath is the remote folder an editor opens for this target, or "" for
@@ -61,7 +64,7 @@ func (t sandboxSSHAlias) remotePath(pathOverride string) string {
 		}
 		return ""
 	}
-	return resolveRemoteWorkspacePath(t.repoName, pathOverride)
+	return resolveRemoteWorkspacePath(t.agentCWD, t.repoName, pathOverride)
 }
 
 // validateBareMetalPath rejects a relative --path for a bare-metal rig, where
@@ -84,6 +87,8 @@ func openSandboxInEditor(cmd *cobra.Command, editor string, paths basedir.Paths,
 		return openSandboxInClaudeTarget(cmd, paths, target, pathOverride)
 	case "codex":
 		return openSandboxInCodexTarget(cmd, paths, target, pathOverride)
+	case "orca":
+		return openSandboxInOrcaTarget(cmd, paths, target, pathOverride)
 	case "paseo":
 		return openSandboxInPaseoTarget(cmd, target)
 	case "herdr":
@@ -112,6 +117,7 @@ var (
 	wslResolveTarget   = wslbridge.ResolveTarget
 	wslEditorExe       = wslbridge.EditorExe
 	wslLaunchWindows   = wslbridge.LaunchDetached
+	wslOpenURL         = wslbridge.OpenURL
 	mirrorSSHToWindows = ssh.MirrorToWindows
 )
 
@@ -158,17 +164,11 @@ func resolveEditorLauncher(cli, installHint string, paths basedir.Paths) (func(a
 	}, nil
 }
 
-// resolveWindowsEditorLauncher prepares the Windows side of a WSL launch: it
-// mirrors the SSH config, identity, and host-key pins to the Windows user's
-// .ssh directory so the editor's own OpenSSH can reach the sandbox, then
-// returns a launcher that opens the Windows editor on the desktop.
+// resolveWindowsEditorLauncher prepares the Windows side of a WSL launch,
+// then returns a launcher that opens the Windows editor on the desktop.
 func resolveWindowsEditorLauncher(cli string, paths basedir.Paths) (func(args ...string) error, error) {
-	windowsTarget, err := wslResolveTarget()
-	if err != nil {
-		return nil, fmt.Errorf("resolve the Windows side: %w", err)
-	}
-	if err := mirrorSSHToWindows(paths, windowsTarget); err != nil {
-		return nil, fmt.Errorf("mirror SSH config to Windows: %w", err)
+	if _, err := prepareWindowsSide(paths); err != nil {
+		return nil, err
 	}
 	exe, err := wslEditorExe(cli)
 	if err != nil {
@@ -177,21 +177,56 @@ func resolveWindowsEditorLauncher(cli string, paths basedir.Paths) (func(args ..
 	return func(args ...string) error { return wslLaunchWindows(exe, args...) }, nil
 }
 
+// prepareWindowsSide resolves the Windows side of a WSL launch and mirrors
+// the SSH config, identity, and host-key pins to the Windows user's .ssh
+// directory, so a Windows application's own OpenSSH can reach the sandbox.
+func prepareWindowsSide(paths basedir.Paths) (wslbridge.Target, error) {
+	windowsTarget, err := wslResolveTarget()
+	if err != nil {
+		return wslbridge.Target{}, fmt.Errorf("resolve the Windows side: %w", err)
+	}
+	if err := mirrorSSHToWindows(paths, windowsTarget); err != nil {
+		return wslbridge.Target{}, fmt.Errorf("mirror SSH config to Windows: %w", err)
+	}
+	return windowsTarget, nil
+}
+
+// resolveDesktopApp returns the paths a desktop app (Claude Desktop, Codex,
+// Orca) reads its config from and the function that opens it by URL. Under
+// WSL the app is taken to be the Windows build, so the SSH state is mirrored to
+// Windows, the config goes under the Windows user profile, and the URL opens
+// on the Windows desktop. Only the home-based files of the returned paths
+// (such as ClaudeSettingsFile and CodexConfigFile) point at the Windows side.
+func resolveDesktopApp(paths basedir.Paths) (basedir.Paths, func(url string) error, error) {
+	if !wslIsWSL() {
+		return paths, openApp, nil
+	}
+	windowsTarget, err := prepareWindowsSide(paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	return basedir.New(windowsTarget.Home), wslOpenURL, nil
+}
+
 // openSandboxInClaudeTarget registers a prepared SSH target in Claude Desktop.
 func openSandboxInClaudeTarget(cmd *cobra.Command, paths basedir.Paths, target sandboxSSHAlias, pathOverride string) error {
+	appPaths, openURL, err := resolveDesktopApp(paths)
+	if err != nil {
+		return err
+	}
 	host := appcfg.ClaudeSSHHost{
 		ID:             target.alias,
 		Name:           "Amika: " + target.sandboxName,
 		SSHHost:        target.alias,
 		StartDirectory: target.remotePath(pathOverride),
 	}
-	if _, err := appcfg.UpsertClaudeSSHConfig(paths, host); err != nil {
+	if _, err := appcfg.UpsertClaudeSSHConfig(appPaths, host); err != nil {
 		return fmt.Errorf("write Claude settings: %w", err)
 	}
 
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "Registered SSH environment %q for rig %q in Claude Desktop.\n", host.Name, target.sandboxName)
-	if err := openApp("claude://code/new"); err != nil {
+	if err := openURL("claude://code/new"); err != nil {
 		fmt.Fprintf(out, "Could not launch Claude Desktop automatically (%v); open it yourself.\n", err)
 	} else {
 		fmt.Fprintf(out, "Opening Claude Desktop...\n")
@@ -202,13 +237,21 @@ func openSandboxInClaudeTarget(cmd *cobra.Command, paths basedir.Paths, target s
 
 // openSandboxInCodexTarget enables Codex remote connections for a prepared SSH target.
 func openSandboxInCodexTarget(cmd *cobra.Command, paths basedir.Paths, target sandboxSSHAlias, pathOverride string) error {
-	if _, err := appcfg.EnableCodexRemoteConnections(paths); err != nil {
+	appPaths, openURL, err := resolveDesktopApp(paths)
+	if err != nil {
+		return err
+	}
+	if _, err := appcfg.EnableCodexRemoteConnections(appPaths); err != nil {
 		return fmt.Errorf("enable Codex remote connections: %w", err)
+	}
+	sshConfig := "~/.ssh/config"
+	if wslIsWSL() {
+		sshConfig = `%USERPROFILE%\.ssh\config`
 	}
 
 	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "Enabled Codex remote connections; SSH host %q for rig %q is available from ~/.ssh/config.\n", target.alias, target.sandboxName)
-	if err := openApp("codex://"); err != nil {
+	fmt.Fprintf(out, "Enabled Codex remote connections; SSH host %q for rig %q is available from %s.\n", target.alias, target.sandboxName, sshConfig)
+	if err := openURL("codex://"); err != nil {
 		fmt.Fprintf(out, "Could not launch Codex automatically (%v); open it yourself.\n", err)
 	} else {
 		fmt.Fprintf(out, "Opening Codex...\n")
@@ -218,6 +261,41 @@ func openSandboxInCodexTarget(cmd *cobra.Command, paths basedir.Paths, target sa
 			target.alias, remotePath)
 	} else {
 		fmt.Fprintf(out, "In Codex, open Settings > Connections, enable host %q, and choose a remote folder.\n", target.alias)
+	}
+	return nil
+}
+
+// openSandboxInOrcaTarget launches Orca and prints the steps that add a
+// prepared SSH target to it. Orca exposes no CLI command or deep link for
+// adding an SSH host, but its SSH Hosts settings import the concrete Host
+// entry `rig open` wrote to Amika's managed SSH config, which ~/.ssh/config
+// includes, so the user usually only connects.
+//
+// Under WSL, Orca is taken to be the Windows build, which is how Orca supports
+// WSL (it opens \\wsl.localhost repos and WSL terminals itself). That build
+// imports hosts from %USERPROFILE%\.ssh\config, so the host must be mirrored
+// there; Orca reads none of the other files `rig open` writes.
+func openSandboxInOrcaTarget(cmd *cobra.Command, paths basedir.Paths, target sandboxSSHAlias, pathOverride string) error {
+	_, openURL, err := resolveDesktopApp(paths)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "SSH host for rig %q:\n\n  %s\n\n", target.sandboxName, target.alias)
+	if err := openURL("orca://"); err != nil {
+		fmt.Fprintf(out, "Could not launch Orca automatically (%v); open it yourself.\n\n", err)
+	} else {
+		fmt.Fprintf(out, "Opening Orca...\n\n")
+	}
+	fmt.Fprintln(out, "In Orca:")
+	fmt.Fprintln(out, "  1. Open Settings > SSH Hosts.")
+	fmt.Fprintln(out, "  2. Find the host above in the list. If it is missing, click Add host,")
+	fmt.Fprintln(out, "     enter it under Host or alias, and click Add host.")
+	fmt.Fprintln(out, "  3. Click Connect on the host.")
+	if remotePath := target.remotePath(pathOverride); remotePath != "" {
+		fmt.Fprintf(out, "  4. Add a project on that host (e.g. %s) and create worktrees on it.\n", remotePath)
+	} else {
+		fmt.Fprintln(out, "  4. Add a project on that host and create worktrees on it.")
 	}
 	return nil
 }
@@ -237,12 +315,23 @@ func openSandboxInPaseoTarget(cmd *cobra.Command, target sandboxSSHAlias) error 
 	fmt.Fprintln(out)
 	// A bare-metal rig's login account is the host's own, which the managed
 	// SSH config already names for this alias, so the URL leaves it out.
+	// Any other rig names the account its SSH session reported: amika on a
+	// rig built from Amika's images, the provider's own on one that is not.
 	if target.bareMetal {
 		fmt.Fprintf(out, "ssh://%s\n", target.alias)
 	} else {
-		fmt.Fprintf(out, "ssh://amika@%s\n", target.alias)
+		fmt.Fprintf(out, "ssh://%s@%s\n", target.loginUser(), target.alias)
 	}
 	return nil
+}
+
+// loginUser is the account the rig's SSH session logs in as, or
+// apiclient.DefaultSSHUser when the session did not say.
+func (t sandboxSSHAlias) loginUser() string {
+	if t.sshUser != "" {
+		return t.sshUser
+	}
+	return apiclient.DefaultSSHUser
 }
 
 // herdrMachine is the subset of a `herdr machine list --json` entry amika reads.
@@ -304,22 +393,60 @@ func listHerdrMachines() ([]herdrMachine, error) {
 }
 
 // resolveRemoteWorkspacePath computes the remote path to open in the editor.
-// An absolute pathOverride is used verbatim; a relative one is joined onto
-// /home/amika so that e.g. "workspace/biz" → "/home/amika/workspace/biz".
-// When pathOverride is empty the default workspace path is used, optionally
-// extended with the repo name.
-func resolveRemoteWorkspacePath(repoName, pathOverride string) string {
+// agentCWD is the API's agent_cwd: the directory agents run in, which the
+// server builds as <home>/workspace[/<repo>] from the provider's own home
+// directory. An absolute pathOverride is used verbatim; a relative one is
+// joined onto the rig's home, so that e.g. "workspace/biz" →
+// "<home>/workspace/biz". With no pathOverride, agentCWD is used.
+//
+// A control plane that does not report agent_cwd sends none, and the rig is
+// then taken to be one built from Amika's images: home /home/amika, and the
+// workspace path extended with the repo name.
+func resolveRemoteWorkspacePath(agentCWD, repoName, pathOverride string) string {
+	home := rigHomeDir(agentCWD, repoName)
 	if pathOverride != "" {
 		if path.IsAbs(pathOverride) {
 			return pathOverride
 		}
-		return path.Join("/home/amika", pathOverride)
+		return path.Join(home, pathOverride)
 	}
-	remotePath := "/home/amika/workspace"
+	if path.IsAbs(agentCWD) {
+		return agentCWD
+	}
+	remotePath := path.Join(home, "workspace")
 	if repoName != "" {
 		remotePath = remotePath + "/" + repoName
 	}
 	return remotePath
+}
+
+// defaultRigHome is the login account's home on a rig built from Amika's
+// images. A provider's own image can put it elsewhere (InstaBox uses
+// /data/home), which agent_cwd reports.
+const defaultRigHome = "/home/amika"
+
+// rigHomeDir derives the rig's home from agentCWD, which the server builds as
+// <home>/workspace or <home>/workspace/<repo> (getRepoDir in @amika/sandbox).
+// The repo is absent when the rig has none, or when cloning it failed. It
+// returns defaultRigHome when agentCWD is empty or has another shape.
+func rigHomeDir(agentCWD, repoName string) string {
+	if !path.IsAbs(agentCWD) {
+		return defaultRigHome
+	}
+	dir := path.Clean(agentCWD)
+	suffixes := []string{"/workspace"}
+	if repoName != "" {
+		suffixes = append([]string{"/workspace/" + repoName}, suffixes...)
+	}
+	for _, suffix := range suffixes {
+		if home, ok := strings.CutSuffix(dir, suffix); ok {
+			if home == "" {
+				return "/"
+			}
+			return home
+		}
+	}
+	return defaultRigHome
 }
 
 // openApp hands a URL scheme to the OS so the associated desktop app launches

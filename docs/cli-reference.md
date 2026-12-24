@@ -37,7 +37,7 @@ name=$(amika sandbox create --remote --no-git -o json | jq -r .name)
 amika sandbox delete a b c --remote --force -o json | jq '.[] | select(.status=="error")'
 ```
 
-Commands honoring `--output`: the read commands `sandbox list`, `snapshot list`, `service list`, `auth status`, and `secret <provider> list`, plus `sandbox create`, `sandbox start`, `sandbox stop`, `sandbox delete`, `sandbox agent-send`, `snapshot create`, `snapshot delete`, `secret <provider> push`/`delete`, `secret ssh-keygen`, `secret ssh-key create`/`push`/`list`/`delete`, `host list`/`get`/`delete`, `auth login --api-key-file`, `auth logout`, `auth api-key create`, and `skill install`. Commands that open a shell or editor (`sandbox connect`, `sandbox open`) or display a masked credential table and prompt for confirmation (`secret extract`, `secret push`) reject `-o json`/`json-pretty` since they produce no JSON result. `sandbox ssh` and `scp` do not accept `--output` at all (see above).
+Commands honoring `--output`: the read commands `sandbox list`, `snapshot list`, `service list`, `auth status`, and `secret <provider> list`, plus `sandbox create`, `sandbox start`, `sandbox stop`, `sandbox delete`, `sandbox agent-send`, `snapshot create`, `snapshot delete`, `secret <provider> push`/`delete`, `secret ssh-keygen`, `secret ssh-key create`/`push`/`list`/`delete`, `host list`/`get`/`delete`, `job create`/`list`/`get`/`update`/`pause`/`resume`/`delete`/`run`, `job runs list`/`get`/`cancel`, `auth login --api-key-file`, `auth logout`, `auth api-key create`, and `skill install`. Commands that open a shell or editor (`sandbox connect`, `sandbox open`) or display a masked credential table and prompt for confirmation (`secret extract`, `secret push`) reject `-o json`/`json-pretty` since they produce no JSON result. `sandbox ssh` and `scp` do not accept `--output` at all (see above).
 
 ## `amika send`
 
@@ -172,6 +172,13 @@ amika sandbox create dev-sandbox --snapshot amika-mono-base
 
 # Run it on one of your organization's own hosts, at one of that host's sizes
 amika sandbox create dev-sandbox --host alpha.lan --size small
+
+# Run it at a provider: in your organization's default account there, or on Amika Cloud
+amika sandbox create dev-sandbox --provider instabox
+
+# Run it in one of your organization's own provider accounts
+amika sandbox create dev-sandbox --provider instabox --cloud-account prod
+amika sandbox create dev-sandbox --cloud-account id=cacc_123
 ```
 
 #### Flags
@@ -181,8 +188,10 @@ amika sandbox create dev-sandbox --host alpha.lan --size small
 | `--preset <name>`       |                      | Use a preset environment, e.g. `coder` or `coder-plus-docker`. See [presets.md](presets.md)                                          |
 | `--size <size>`         | `m`                  | Rig size, e.g. `m` or `a1.medium`. The API validates it and lists what your provider offers. With `--host`, one of that host's own sizes instead, defaulting to 4 vCPU / 8 GiB / 20 GiB rather than `m` |
 | `--host <hostname\|id>` |                      | Run the rig on one of your organization's own hosts rather than on Amika Cloud. See [`amika host`](#amika-host). With `--snapshot`, boots one of that host's own snapshots; a snapshot taken anywhere else is refused. The create fails if the control plane did not put the rig on that host |
+| `--provider <name>`     |                      | Sandbox provider to run the rig at, e.g. `instabox`. The rig goes to your organization's default account there (see [`amika cloud-account`](#amika-cloud-account)), or to Amika Cloud when there is none. Unset, the server's default provider, or the `--cloud-account`'s. Cannot be combined with `--host` |
+| `--cloud-account <account>` |                 | Run the rig in one of your organization's own provider accounts: a name or id, or `name=<name>` / `id=<id>` to match one field. `amika` names Amika Cloud. With no `--provider`, the provider comes from the account. Cannot be combined with `--host`. The create fails if the control plane did not put the rig in that account |
 | `--runtime <name>`      |                      | With `--host`, the host runtime to run the rig on: `smol`, `lume`, or `bare_metal`. Unset, the preset's default runtime; on a host whose only runtime is `bare_metal`, that one. `bare_metal` makes the rig the host machine itself, and takes only a name: no repo, preset, size, snapshot, secrets, or setup script. A repo detected from the working directory is dropped for it |
-| `--git <path\|url>`     |                      | Mount the git repo at `path` or cloned from a URL (HTTPS, SSH) to `/home/amika/workspace/{repo}`. If omitted, auto-detects the repo containing the current working directory |
+| `--git <path\|url>`     |                      | Mount the git repo at `path` or cloned from a URL (HTTPS, SSH) to `workspace/{repo}` in the rig's home (`/home/amika/workspace/{repo}` on Amika's images). If omitted, auto-detects the repo containing the current working directory |
 | `--no-git`              | `false`              | Skip git auto-detection; create a sandbox without mounting any repo                                                                  |
 | `--env <KEY=VALUE>`     |                      | Set environment variable. Repeatable                                                                                                 |
 | `--connect`             | `false`              | Connect to the rig shell immediately after creation                                                                                  |
@@ -209,7 +218,7 @@ amika sandbox list
 
 Output columns: `NAME`, `STATE`, `REPO`, `BRANCH`, `CREATOR`.
 
-Pass `-l`/`--long` for the full set, which adds `ID`, `BASE_SNAPSHOT`, `PORTS`, and `CREATED`:
+Pass `-l`/`--long` for the full set, which adds `ID`, `PROVIDER`, `RUNTIME`, `BASE_SNAPSHOT`, `PORTS`, and `CREATED`:
 
 ```bash
 amika sandbox list --long
@@ -222,6 +231,8 @@ The `REPO` column shows the repository name parsed from the sandbox's `repo_url`
 The `CREATOR` column shows the human who created the sandbox (name, falling back to email). It is `-` when the server could not resolve a creator (deleted user, API-key principal, or `noop` auth mode).
 
 The `ID` column shows the sandbox id, and `BASE_SNAPSHOT` shows the snapshot it was built from. Either shows `-` when the sandbox has no value for it.
+
+The `PROVIDER` column shows where a cloud rig runs as `<provider>/<account>`: `e2b/amika` for Amika Cloud, or `instabox/prod` for your organization's account `prod`. It is `-` for a rig on one of your organization's own hosts, whose `RUNTIME` column says how it runs there. With `-o json`, every rig carries `cloud_account`: `{"id", "name"}`, or `null` on Amika Cloud.
 
 ### `amika sandbox connect`
 
@@ -332,7 +343,7 @@ is an alias, and `--editor` is an alias for `--app`. `--app` is required:
 there is no default app.
 
 The command adds a named SSH connection to Amika's managed config (so editors
-such as Codex that enumerate `Host` entries can find it), then starts or
+such as Codex and Orca that enumerate `Host` entries can find it), then starts or
 configures the selected editor:
 
 - `cursor` launches Cursor connected to the sandbox.
@@ -343,6 +354,11 @@ configures the selected editor:
 - `codex` enables Codex's `remote_connections` feature (in
   `~/.codex/config.toml`), then opens Codex; enable the host under
   Settings > Connections.
+- `orca` opens Orca and prints how to connect to the sandbox: under
+  Settings > SSH Hosts, find the sandbox's host and click Connect. Orca
+  imports the host from `~/.ssh/config`; if it is missing, click Add host and
+  enter it under Host or alias. Orca has no command or link that adds a host
+  for you.
 - `paseo` prints the SSH host to add in Paseo under Hosts > Add host >
   Remote SSH.
 - `herdr` runs `herdr machine add <ssh-host> --label <name>`, which connects
@@ -359,7 +375,14 @@ amika secret ssh-keygen
 ```
 
 To use an existing key, pass `--import <public-key-file>` instead. `--path` has
-no effect with `paseo` or `herdr`.
+no effect with `paseo` or `herdr`. With `orca`, it only changes the folder
+the printed instructions suggest adding as a project.
+
+Without `--path`, the editor opens the directory the rig's agents run in, which
+the API reports as `agent_cwd`: `/home/amika/workspace/<repo>` on a rig built
+from Amika's images. A rig in your organization's own provider account can use
+the provider's image, with another home directory and login account, and the
+command follows both.
 
 A bare-metal rig (runtime `bare_metal`) logs in as the host's own account
 rather than `amika`, so it has no `/home/amika/workspace`. Without `--path`, Cursor and VS
@@ -371,15 +394,25 @@ Windows application. The command mirrors the managed SSH config, identity,
 and host-key pins to the Windows side (`%USERPROFILE%\.ssh\amika.conf`, added
 via an `Include` line) with a `ProxyCommand` that re-enters your WSL
 distribution through `wsl.exe`, then launches the Windows editor directly
-with `--remote ssh-remote+<alias>`. This needs WSL interop (`cmd.exe`,
+with `--remote ssh-remote+<alias>`. `--app claude` and `--app codex` mirror
+the same SSH state, write their settings to the Windows profile
+(`%USERPROFILE%\.claude\settings.json` and `%USERPROFILE%\.codex\config.toml`)
+instead of the WSL home, and open the Windows app. `--app orca` mirrors the
+same SSH state and opens the Windows build of Orca, which imports the host
+from `%USERPROFILE%\.ssh\config`. This needs WSL interop (`cmd.exe`,
 `wslpath`, `whoami.exe`, `icacls.exe`) and `WSL_DISTRO_NAME` set (any
-interactive WSL shell sets it).
+interactive WSL shell sets it); without them these apps fail instead of
+configuring only the WSL side.
+
+If a desktop app is not installed on Windows, the command still finishes the
+setup and says it could not launch the app.
 
 ```bash
 amika sandbox open my-sandbox --app=cursor
 amika sandbox open my-sandbox --app=vscode
 amika sandbox open my-sandbox --app=claude
 amika sandbox open my-sandbox --app=codex
+amika sandbox open my-sandbox --app=orca
 amika sandbox open my-sandbox --app=paseo
 amika sandbox open my-sandbox --app=herdr
 amika sandbox code my-sandbox --editor=vscode
@@ -387,9 +420,9 @@ amika sandbox code my-sandbox --editor=vscode
 
 | Flag              | Default  | Description                                              |
 | ----------------- | -------- | -------------------------------------------------------- |
-| `--app <name>`    | —        | Required. App or editor to open: `cursor`, `vscode`, `claude`, `codex`, `paseo`, or `herdr` |
+| `--app <name>`    | —        | Required. App or editor to open: `cursor`, `vscode`, `claude`, `codex`, `orca`, `paseo`, or `herdr` |
 | `--editor <name>` | —        | Alias for `--app`                                        |
-| `--path <path>`   | —        | Override the remote path to open (absolute, or relative to the rig workspace root; must be absolute on a bare-metal rig) |
+| `--path <path>`   | —        | Override the remote path to open (absolute, or relative to the rig's home directory; must be absolute on a bare-metal rig) |
 
 ### `amika sandbox agent-send`
 
@@ -463,6 +496,125 @@ Deletes each host and its stored secret. `rm` and `remove` are aliases. A host t
 
 ---
 
+## `amika cloud-account`
+
+By default a cloud rig runs in a provider account that Amika owns and pays for. Connect your organization's own account at a sandbox provider, such as InstaBox, and its rigs run on your provider quota and bill instead (bring your own cloud). `cloud-accounts` is an alias. Cloud accounts are in beta: where they are not enabled, these commands fail with HTTP 404.
+
+A provider can have one connected account for now, and one default account. A rig create that names the provider and no account lands in the default one, or on Amika Cloud when there is none; `amika rig create --cloud-account <account>` names one. The account name `amika` always means Amika Cloud. An `<account>` is the account's name or id, or `name=<name>` / `id=<id>` to match one field. Names are unique per provider, so `--provider` narrows a name that two providers share.
+
+Amika stores the account's API key and never returns it. The key is never a plain flag value, which would land in shell history: pass `--api-key-file <path>` (`-` reads stdin) or `--api-key-env <var>`. Amika does not test the key when you connect it.
+
+```bash
+# Connect an account and make it the default for new InstaBox rigs
+amika cloud-account create --provider instabox --name prod --api-key-file ./instabox-key --default
+vault kv get -field=key secret/instabox | amika cloud-account create --provider instabox --name prod --api-key-file -
+
+# Run rigs in it
+amika rig create dev --provider instabox
+amika rig create dev --cloud-account prod
+
+# Inspect, change, and disconnect
+amika cloud-account list
+amika cloud-account get prod --provider instabox
+amika cloud-account update prod --api-key-env INSTABOX_API_KEY
+amika cloud-account unset-default prod
+amika cloud-account delete prod
+```
+
+### `amika cloud-account create`
+
+Connects an account. `--provider`, `--name`, and one of `--api-key-file` or `--api-key-env` are required. The name is 1 to 63 lowercase letters, digits, and `-`, starting with a letter or digit. The API refuses a second account for a provider (`cloud_account_exists`) and a name already in use there (`cloud_account_name_taken`).
+
+| Flag                    | Default | Description                                               |
+| ----------------------- | ------- | --------------------------------------------------------- |
+| `--provider <name>`     |         | Sandbox provider of the account, e.g. `instabox`          |
+| `--name <name>`         |         | Name of the account; not `amika`                          |
+| `--api-key-file <path>` |         | Read the provider API key from this file (`-` for stdin)  |
+| `--api-key-env <var>`   |         | Read the provider API key from this environment variable  |
+| `--default`             | `false` | Make it the provider's default account for new rigs       |
+
+### `amika cloud-account list`, `amika cloud-account get <account>`
+
+`list` shows `PROVIDER`, `NAME`, `DEFAULT`, `ID`, and `CREATED`; `--provider` filters. `-o json` emits `{"items": [...]}`. `get` shows one account. Neither shows the key.
+
+### `amika cloud-account update <account>`, `set-default`, `unset-default`
+
+`update` changes only what its flags give: `--name`, or a new key from `--api-key-file` or `--api-key-env`. Each rig in the account uses a new key from its next operation; running rigs keep running. `set-default` makes the account its provider's default, replacing the previous one. `unset-default` leaves the provider with no default, so rigs that name only the provider go to Amika Cloud.
+
+### `amika cloud-account delete <account> [...]`
+
+Disconnects each account and deletes its stored key. The account at the provider is untouched. An account that still has rigs or snapshots in it is refused (`cloud_account_in_use`); delete those first. `rm` and `remove` are aliases; `-f`/`--force` skips the confirmation prompt and is required with `-o json`.
+
+---
+
+## `amika job`
+
+Run commands on a rig on a cron schedule, such as a nightly test run or dependency audit, without keeping a machine awake to fire them. `jobs` is an alias. Jobs are in beta: where they are not enabled, these commands fail with HTTP 404.
+
+A job is a cron schedule plus an ordered list of steps. Each time a slot comes due, or `amika job run` starts one, the job gets a job run. The job run executes the steps one at a time on one rig, as Command Runs, and stops at the first step that fails. A `<job>` is a job's name or id, or `name=<name>` / `id=<id>` to match one field.
+
+```bash
+# Run the tests on rig "dev" at 02:00 Warsaw time every day
+amika job create nightly-tests --schedule "0 2 * * *" --timezone Europe/Warsaw \
+  --rig dev --command "make test" --timeout 30m
+
+# Create a job from a full request body, e.g. one that creates a fresh rig per run
+amika job create --file job.json
+
+# Start a run now, then follow it
+amika job run nightly-tests
+amika job runs list --job nightly-tests
+amika job runs get <job-run-id>
+amika job runs cancel <job-run-id>
+
+# Pause, resume, change, and delete
+amika job pause nightly-tests
+amika job resume nightly-tests
+amika job update nightly-tests --schedule "0 3 * * *"
+amika job delete nightly-tests
+```
+
+### `amika job create <name>`
+
+Creates a job from flags, with one step per `--command`, all on the rig `--rig` names. The schedule is a 5-field cron expression (minute, hour, day of month, month, day of week) or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`, and fires must be at least 5 minutes apart. For anything the flags do not cover, such as a new rig for each job run (`rig_create`), pass the API's `CreateJobRequest` body as JSON with `--file` (`-` reads stdin); `amika job create --help` shows an example.
+
+The command sends a fresh `Idempotency-Key` on each run. Pass `--idempotency-key` and reuse it on a retry so that the retry returns the job the first attempt created.
+
+| Flag                         | Default | Description                                                                        |
+| ---------------------------- | ------- | ---------------------------------------------------------------------------------- |
+| `--schedule <cron>`          |         | Cron schedule (required without `--file`)                                          |
+| `--timezone <zone>`          | `UTC`   | IANA time zone the schedule is read in                                             |
+| `--rig <rig>`                |         | Rig every step runs on (required without `--file`)                                 |
+| `--command <command>`        |         | Shell command of one step; repeat for more steps, run in order                     |
+| `--timeout <duration>`       | `1h`    | Maximum run time of each step once it starts                                       |
+| `--queue-timeout <duration>` |         | Maximum wait for each step to start                                                |
+| `--session <name>`           |         | FIFO lane on the rig the steps run in                                              |
+| `--cwd <dir>`                |         | Working directory of each step                                                     |
+| `--description <text>`       |         | Description of the job                                                             |
+| `--rig-status-on-finish <s>` |         | Rig status once a job run ends: `active`, `stopped`, or `deleted`                  |
+| `--overlap-policy <p>`       | `skip`  | `skip` or `allow` a scheduled run while an earlier one is still pending or running |
+| `--paused`                   | `false` | Create the job paused                                                              |
+| `--file <path>`              |         | Read the whole request body from a JSON file; replaces the flags above             |
+| `--idempotency-key <key>`    |         | Key that makes a retry return the job the first attempt created                    |
+
+### `amika job list`, `amika job get <job>`
+
+`list` shows every job (all pages) with its state, schedule, time zone, next run, and step count; `--enabled` or `--paused` filters. `-o json` emits `{"items": [...], "next_cursor": null}`. `get` shows one job and its steps.
+
+### `amika job update <job>`, `pause`, `resume`
+
+`update` changes only the fields whose flags are given: `--name`, `--description` (empty clears it), `--schedule`, `--timezone`, `--rig-status-on-finish` (`none` clears it), and `--overlap-policy`. To replace the steps, pass an `UpdateJobRequest` body with `--file`. `pause` stops the schedule; `resume` restarts it at its next future slot, skipping the slots missed while paused.
+
+### `amika job delete <job> [...]`
+
+Deletes each job and its job runs; the Command Runs they created stay. A job with a pending or running job run is refused: pause it, cancel the run with `amika job runs cancel`, and try again once the run ends. `rm` and `remove` are aliases; `-f`/`--force` skips the confirmation prompt and is required with `-o json`.
+
+### `amika job run <job>`, `amika job runs list`, `amika job runs get <id>`, `amika job runs cancel <id>`
+
+`run` starts a job run now. It ignores the job's overlap policy and does not move its next scheduled run. `runs list` shows job runs newest first, filtered by `--job`, `--status` (`pending`, `running`, `succeeded`, `failed`, `skipped`, `cancelled`), and `--trigger` (`cron`, `manual`), up to `--limit` (default 20). `runs get` shows one job run with its Command Run ids and the error that ended it, if any. `runs cancel` cancels a pending job run at once. For a running one it stops the current step and starts no more; the job run ends `cancelled` once that step stops and the job's rig status on finish is applied, so follow it with `runs get`. It does nothing to a job run that already ended, and it does not pause the job's schedule.
+
+---
+
 ## `amika scp`
 
 Copy files between the local machine, sandboxes, and SSH hosts over Amika's direct WebSocket transport, the same one [`sandbox ssh`](#amika-sandbox-ssh) uses. Requires an SSH identity from `amika secret ssh-keygen`.
@@ -533,6 +685,11 @@ touched.
 | `StrictHostKeyChecking` / `UserKnownHostsFile` | `yes`, Amika's file      | Pin each sandbox host key in a dedicated file, so a change fails closed    |
 | `ProxyCommand`                                 | `amika plumbing …`     | Carry the session over Amika's WebSocket transport instead of a TCP dial   |
 | `ServerAliveInterval` / `ServerAliveCountMax`  | `15`, `3`                | Notice a dead transport instead of hanging                                 |
+
+The `ProxyCommand` also checks the transport on its own. It sends a WebSocket
+ping every 15 seconds. It exits with an error when a ping gets no answer in 30
+seconds, or when the transport takes no data for 30 seconds. So a dead
+connection ends even with `ServerAliveInterval=0`.
 
 A bare-metal rig logs in as the account running `amika-hostd` on
 that machine, which the control plane reports with each SSH session. When
@@ -660,7 +817,7 @@ never includes it in its own output or in `-o json`.
 ```bash
 # Create an organization key for a host daemon, hand it to setup, remove the file
 dir=$(mktemp -d)
-amika auth api-key create --name build-01-hostd --out "$dir/api-key"
+amika auth api-key create --name build-01-hostd --permission org:access --out "$dir/api-key"
 amika-hostd setup --non-interactive --hostname build-01 < "$dir/api-key"
 rm -rf "$dir"
 
@@ -687,15 +844,19 @@ response without its `value`), in the API's camelCase spelling:
 {"id":"key_01J...","name":"build-01-hostd","scope":"organization","obfuscatedValue":"sk_...a1b2","lastUsedAt":null,"createdAt":"2026-10-12T00:00:00.000Z","updatedAt":"2026-10-12T00:00:00.000Z"}
 ```
 
-| Flag              | Default        | Description                                                                  |
-| ----------------- | -------------- | ---------------------------------------------------------------------------- |
-| `--name <name>`   |                | Name for the key, shown in the web app's settings. Required                  |
-| `--out <file>`    |                | File to write the key to. Required                                           |
-| `--scope <scope>` | `organization` | `organization` (owned by your organization) or `user` (owned by you)         |
-| `--force`, `-f`   | `false`        | Replace `--out` if it already exists                                         |
+| Flag                        | Default        | Description                                                                                                                   |
+| --------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `--name <name>`             |                | Name for the key, shown in the web app's settings. Required                                                                   |
+| `--out <file>`              |                | File to write the key to. Required                                                                                            |
+| `--scope <scope>`           | `organization` | `organization` (owned by your organization) or `user` (owned by you)                                                          |
+| `--permission <permission>` |                | What an organization key can do: `org:access` or `end-users:act-as`. Required for an organization key; refused for a user key |
+| `--force`, `-f`             | `false`        | Replace `--out` if it already exists                                                                                          |
 
 A user-scoped key acts as you, and an organization-scoped API key has no user
-behind it, so it cannot create one.
+behind it, so it cannot create one. An organization key must name one
+permission: `org:access` gives full access to your organization, and
+`end-users:act-as` makes a key that acts as your end-users. Only organization
+owners can create an `end-users:act-as` key.
 
 Requires `amika auth login` or `AMIKA_API_KEY`. When `--scope` is omitted, the
 request leaves the field out and the API applies its default, `organization`.

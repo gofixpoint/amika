@@ -1,6 +1,5 @@
 /** Parse `amika-hostd` commands and run them against injectable effects. */
-import { execFile, spawn } from "node:child_process";
-import { accessSync, constants } from "node:fs";
+import { execFile } from "node:child_process";
 import { isIPv6 } from "node:net";
 import { userInfo } from "node:os";
 import { parseArgs } from "node:util";
@@ -15,7 +14,7 @@ import {
   setHostUrl as setHostUrlInAmika,
   type RegisteredHost,
 } from "./amika-api.js";
-import { amikadBinary, ensureAmikad } from "./amikad-install.js";
+import { amikadBinary } from "./amikad-install.js";
 import {
   bareMetalRuntime,
   type BareMetalRuntime,
@@ -54,12 +53,23 @@ import {
 } from "./runtime-router.js";
 import { lumeRuntime } from "./lume-runtime.js";
 import {
+  buildMacosImagesInBackground,
+  findLume,
+  MACOS_IMAGE_COST,
+  missingMacosImages,
+} from "./lume-setup.js";
+import {
   checkReload,
   readReloadResult,
   writeReloadResult,
   type ReloadResult,
 } from "./reload.js";
-import { updateRuntimes } from "./runtime-update.js";
+import {
+  refuseTurningOffWithRigs,
+  updateRuntimes,
+  type RuntimeChange,
+} from "./runtime-update.js";
+import { askYesNo, chooseRuntimes } from "./runtime-choice.js";
 import { writePrivateFile } from "./private-file.js";
 import path from "node:path";
 import { openSecrets as openSecretStore, type Secrets } from "./credentials.js";
@@ -72,6 +82,7 @@ import {
   claimPidFile as claimPidFileOnDisk,
   daemonPaths,
   ensureNotRunning,
+  isAmikadRunning as isAmikadProcess,
   isDaemonProcess,
   isDaemonRunning,
   isSmolvmRunning as isSmolvmProcess,
@@ -80,6 +91,7 @@ import {
   type HandedSecrets,
   readRunningPid,
   hostdDataDir,
+  removePidFile,
   removeSmolvmFiles,
   removeStaleSmolvmFiles,
   startInBackground as spawnInBackground,
@@ -108,12 +120,13 @@ import {
 } from "./prepull.js";
 import { versionText } from "./build-info.js";
 import { PromptCancelled, type Prompt } from "./prompt.js";
+import { runSetup, withoutInvalidSecret, type SetupDeps } from "./setup.js";
+import { uninstall } from "./uninstall.js";
 import {
-  checkBareMetal,
-  runSetup,
-  withoutInvalidSecret,
-  type SetupDeps,
-} from "./setup.js";
+  planInstalls,
+  runInstalls,
+  type RuntimeInstallDeps,
+} from "./runtime-install.js";
 import { setupSkill, type SkillContext } from "./setup-skill.js";
 import {
   DEFAULT_SMOL_API_URL,
@@ -130,6 +143,7 @@ export const USAGE = `Usage: amika-hostd <command> [options]
 
 Commands:
   setup               Set this host's hostname, secret key and Amika API key,
+                      choose the runtimes it runs (installing what they need),
                       and write default rig sizes to the config file
   up                  Register this host with Amika, then start smolvm and the
                       daemon in the background (running setup first if needed).
@@ -140,18 +154,23 @@ Commands:
                       it is not
   serve               Run the HTTP server in the foreground without registering
   config upgrade      Rewrite old tables in the config file in the current
-                      format (the installer runs it on an upgrade)
+                      format (setup does this too)
   capabilities get    Print the runtimes and presets this host offers Amika,
                       as the config file sets them
-  capabilities update --enable|--disable <runtime>
+  capabilities update [--enable|--disable <runtime>]
                       Turn a runtime on or off in the config file, installing
-                      what it needs, and reload the running daemon
+                      what it needs, and reload the running daemon. With no
+                      runtime named, ask about each one, as setup does
   reload              Apply the config file's runtimes, presets, sizes and
                       limits to the running daemon, with no restart
   register-url <url>  Set a listening host's internet-facing URL (e.g. an
                       ngrok or Cloudflare Tunnel URL) to complete its
                       registration. A host whose address Amika assigns takes
                       none
+  uninstall           Stop the daemon, then delete what its runtimes installed:
+                      Lume rigs, and, when you type to confirm, the macOS
+                      images and smolvm. install-amika-hostd.sh --uninstall
+                      runs it, then removes amika-hostd itself
   version             Print version information
 
 Options:
@@ -162,10 +181,15 @@ Options:
   --hostname <name>
                  (setup --non-interactive) This host's name in Amika
   --skill        (setup) Print how an AI agent sets up this host
+  --enable <runtime>, --disable <runtime>
+                 (setup, capabilities update) Turn this runtime on or off
+                 without asking: smol, lume or bare_metal. Repeatable
   --fg           (up) Stay in the foreground instead of backgrounding
   --json         (capabilities, reload) Print JSON, for scripts and agents
-  --dry-run      (capabilities update) Print the plan and change nothing
-  --yes          (capabilities update) Apply the plan without asking
+  --dry-run      (capabilities update, uninstall) Print the plan and change
+                 nothing
+  --yes          (capabilities update, uninstall) Apply the plan without
+                 asking. It never answers a typed-phrase question
   --smolvm       (serve) Also start smolvm, and stop it on exit, as \`up\` does
   --port <port>  Port a listening daemon binds (AMIKA_HOSTD_PORT, TOML port;
                  default 3020)
@@ -207,6 +231,7 @@ export interface CliDeps {
   ) => Promise<void>;
   stopProcess?: typeof stopProcessByPid;
   isSmolvmRunning?: (pid: number) => boolean;
+  isAmikadRunning?: (pid: number) => boolean;
   claimPidFile?: typeof claimPidFileOnDisk;
   notifyReady?: typeof notifyParent;
   isRunning?: (pid: number) => boolean;
@@ -251,10 +276,25 @@ export interface CliDeps {
   lumeRuntime?: typeof lumeRuntime;
   /** The smol runtime over smolvm; tests inject a fake. */
   smolRuntime?: (config: ProviderRuntimeConfig) => MachineRuntime;
-  /** Installs Lume for `capabilities update`; tests inject a fake. */
-  installLume?: (deps: CliDeps) => Promise<void>;
+  /** Installs Lume for setup and `capabilities update`; tests inject a fake. */
+  installLume?: SetupDeps["installLume"];
   /** Finds the `lume` binary; defaults to `findLume`. */
-  findLume?: (env: NodeJS.ProcessEnv) => string | undefined;
+  findLume?: SetupDeps["findLume"];
+  /** Finds smolvm; defaults to `findSmolvm`. */
+  findSmolvm?: RuntimeInstallDeps["findSmolvm"];
+  /** Installs smolvm; tests inject a fake. */
+  installSmolvm?: RuntimeInstallDeps["installSmolvm"];
+  /** The release's engine files beside the bundle; tests inject them. */
+  engineFiles?: RuntimeInstallDeps["engineFiles"];
+  /** Installs the smolmachines engine; tests inject a fake. */
+  installEngine?: RuntimeInstallDeps["installEngine"];
+  /** The Lume templates not built yet; tests inject a fake. */
+  missingMacosImages?: typeof missingMacosImages;
+  /**
+   * Builds the missing Lume templates in the daemon's background; defaults
+   * to `buildMacosImagesInBackground`, tests inject a fake.
+   */
+  buildMacosImages?: typeof buildMacosImagesInBackground;
   /** Tunnel enrolment; defaults to the control plane and the record file. */
   enrol?: EnrolForTunnelDeps["enrol"];
   write?: EnrolForTunnelDeps["write"];
@@ -279,6 +319,9 @@ export async function runCli(
     }
     // Stopping and checking need only the pidfiles, not a valid configuration.
     if (parsed.command === "down") return await down(deps);
+    if (parsed.command === "uninstall") {
+      return await uninstallHost(deps, parsed);
+    }
     if (parsed.command === "status") return status(deps);
     if (parsed.command === "config-upgrade") return upgradeConfigOnDisk(deps);
     if (parsed.command === "capabilities-get") {
@@ -297,6 +340,7 @@ export async function runCli(
         parsed.nonInteractive
           ? { ...deps, ...unattended(deps, parsed.hostname) }
           : deps,
+        { runtimes: parsed.runtimes },
       );
     }
     // `up` reads a placeholder secret (the example's `REPLACE_ME`) as unset,
@@ -321,7 +365,12 @@ export async function runCli(
         // Check first so a second `up` fails without calling Amika.
         ensureNotRunning(daemonPaths(deps.env).pidFile, deps.isRunning);
         let filled = withSecrets(resolved, deps);
+        // An enrolled tunnel host with no API key starts from what it
+        // stored, so a reboot does not leave it offline until someone
+        // supplies a key. It is set up, so setup is not run for it.
+        const stored = storedTunnelStart(filled.config, deps);
         if (
+          stored === undefined &&
           (!hasSettings(filled.config) || filled.strayFileSecret) &&
           deps.prompt &&
           deps.promptSecret
@@ -331,21 +380,36 @@ export async function runCli(
           if (code !== 0) return code;
           filled = withSecrets(resolve(), deps);
         }
-        const config = requireSettings(
-          placedSecrets(filled, deps),
-          REGISTRATION_SETTINGS,
-        );
+        const placed = placedSecrets(filled, deps);
+        const registering =
+          stored === undefined
+            ? requireSettings(placed, REGISTRATION_SETTINGS)
+            : undefined;
+        const config: HostdConfigWith<"secretKey"> =
+          registering ?? requireSettings(placed, ["secretKey"]);
         // Before registering, so Amika never hears of a runtime this
         // machine cannot run.
         checkRuntimesSupported(config.runtimes, platformOf(deps).runtimes());
         const on = config.runtimes.runtimes;
-        if (on.bare_metal) await prepareBareMetal(config, deps);
+        // What setup installed, again: a new hostd can pin a newer amikad
+        // than the last setup installed. Only what the daemon runs.
+        const installs = planInstalls(
+          Object.keys(on) as RuntimeName[],
+          config,
+          { ...deps, platform: platformOf(deps) },
+        );
+        await runInstalls({
+          ...installs,
+          steps: installs.steps.filter((step) => step.daemonUses),
+        });
         // smolvm runs only for smol, so its warnings apply only then.
         if (on.smol) warnUncachedSizes(config, deps);
         // Alongside registration, so a slow smolvm never delays it.
         const checkedSmolvm = on.smol ? warnOldSmolvm(deps) : undefined;
-        const host = await register(config, deps);
-        if (config.transport === "tunnel") await enrol(config, host, deps);
+        const host = registering && (await register(registering, deps));
+        if (registering && host && config.transport === "tunnel") {
+          await enrol(registering, host, deps);
+        }
         await checkedSmolvm;
         // Read before the daemon starts, which records each image it pulls.
         const pending = on.smol
@@ -354,11 +418,18 @@ export async function runCli(
               daemonPaths(deps.env).prepullFile,
             )
           : [];
+        // Before the daemon starts, which begins building them.
+        const unbuilt = on.lume ? await unbuiltLumeImages(config, deps) : [];
         // Start the daemon first, so the operator can expose it (and check the
         // tunnel reaches it) before giving Amika its public URL.
         const finish = (port: number | undefined) => {
           announcePrepull(pending, deps, { foreground: parsed.fg });
-          return completeRegistration(config, host, port, deps);
+          announceLumeBuild(unbuilt, deps, { foreground: parsed.fg });
+          if (registering && host) {
+            return completeRegistration(registering, host, port, deps);
+          }
+          announceStoredStart(deps);
+          return Promise.resolve(true);
         };
         if (parsed.fg) {
           await serveInForeground(config, deps, {
@@ -367,7 +438,12 @@ export async function runCli(
           });
           break;
         }
-        const port = await startBackground(parsed.flags, config, deps);
+        const port = await startBackground(
+          parsed.flags,
+          config,
+          deps,
+          stored?.attachmentCredential,
+        );
         try {
           return (await finish(port)) ? 0 : 1;
         } catch (error) {
@@ -445,9 +521,11 @@ type ParsedCommand =
       skill: boolean;
       nonInteractive: boolean;
       hostname?: string;
+      runtimes: RuntimeChange;
     }
   | { help: false; command: "up"; fg: boolean; flags: HostdFlags }
   | { help: false; command: "down" }
+  | { help: false; command: "uninstall"; yes: boolean; dryRun: boolean }
   | { help: false; command: "status" }
   | { help: false; command: "version" }
   | { help: false; command: "config-upgrade" }
@@ -549,13 +627,12 @@ function printReloadResult(result: ReloadResult, deps: CliDeps) {
   }
 }
 
-/** Lume's release that milestone 0 of spec 028 tested. */
-const LUME_VERSION = "0.6.1";
-
 /**
  * Turn runtimes on or off (`runtime-update.ts`): show the plan, install what
- * a runtime needs, write `[runtimes.*]`, and reload the running daemon. A
- * second run with the same flags changes nothing.
+ * a runtime needs, build the macOS image Lume boots, write `[runtimes.*]`,
+ * and reload the running daemon. With no `--enable` or `--disable`, it asks
+ * about each runtime this machine can run, as setup does. A second run with
+ * the same flags changes nothing.
  */
 async function updateCapabilities(
   deps: CliDeps,
@@ -572,52 +649,68 @@ async function updateCapabilities(
     throw new ConfigError("No config file; run `amika-hostd setup` first.");
   }
   const paths = daemonPaths(deps.env);
+  const platform = platformOf(deps);
+  const asked = options.enable.length === 0 && options.disable.length === 0;
+  let change: RuntimeChange = options;
+  if (asked) {
+    if (!deps.prompt) {
+      throw new ConfigError(
+        "capabilities update asks which runtimes to run; with no terminal, pass --enable <runtime> or --disable <runtime>",
+      );
+    }
+    const current = resolveConfig({
+      env: deps.env,
+      file: withoutInvalidSecret(file),
+    });
+    change = await chooseRuntimes(
+      platform.runtimes(),
+      new Set(Object.keys(current.runtimes.runtimes) as RuntimeName[]),
+      askYesNo(deps.prompt),
+    );
+  }
   const update = updateRuntimes(
     file.contents,
-    options,
+    change,
     path.join(hostdDataDir(deps.env), "lume"),
   );
   const next = resolveConfig({
     env: deps.env,
     file: withoutInvalidSecret({ ...file, contents: update.contents }),
   });
-  checkRuntimesSupported(next.runtimes, platformOf(deps).runtimes());
+  checkRuntimesSupported(next.runtimes, platform.runtimes());
   // A runtime with rigs stays on: hostd never stops a rig to change config.
-  const machines = fileMachineIndex(paths.machineIndexFile).entries();
-  for (const runtime of options.disable) {
-    const rigs = machines.filter(([, owner]) => owner === runtime);
-    if (rigs.length > 0 && update.steps.includes(`Turn off ${runtime}`)) {
-      throw new ConfigError(
-        `${runtime} has ${rigs.length} rig${rigs.length === 1 ? "" : "s"} (${rigs.map(([name]) => name).join(", ")}). Delete ${rigs.length === 1 ? "it" : "them"}, then try again.`,
-      );
-    }
-  }
-  const installsLume =
-    options.enable.includes("lume") &&
-    next.runtimes.runtimes.lume !== undefined &&
-    (deps.findLume ?? findLume)(deps.env) === undefined;
-  const turnsOnBareMetal = update.steps.includes("Turn on bare_metal");
-  // Checked before the plan is shown: a machine that cannot be a rig
-  // (no sshd, a home sshd's StrictModes refuses) is refused unchanged.
-  if (turnsOnBareMetal) checkBareMetal(deps);
+  refuseTurningOffWithRigs(
+    change.disable.filter((name) => update.steps.includes(`Turn off ${name}`)),
+    fileMachineIndex(paths.machineIndexFile).entries(),
+  );
+  // A runtime asked for, or kept on when asked, gets what it needs even when
+  // the file already has it on, so this also repairs a broken install and
+  // restarts a failed macOS image build. Checked before the plan is shown:
+  // a machine that cannot run one is refused unchanged.
+  const on = Object.keys(next.runtimes.runtimes) as RuntimeName[];
+  const wanted = asked ? on : change.enable.filter((name) => on.includes(name));
+  const installs = planInstalls(wanted, next, { ...deps, platform });
+  const images = wanted.includes("lume")
+    ? await (deps.missingMacosImages ?? missingMacosImages)(
+        Object.values(presetImages(next.runtimes, "lume")),
+        deps,
+      )
+    : [];
   const install = [
-    ...(installsLume
-      ? [
-          `Install Lume ${LUME_VERSION} with its installer, into ~/.local/bin (downloads from GitHub; no sudo)`,
-        ]
-      : []),
-    ...(turnsOnBareMetal
-      ? [
-          `Install amikad into ${hostdDataDir(deps.env)}, for SSH to this machine (no sudo)`,
-        ]
-      : []),
+    ...installs.steps.map((step) => step.text),
+    ...images.map(
+      (image: string) =>
+        `Build the macOS image ${image} in amika-hostd's background, refusing macOS rigs until it is done. ${MACOS_IMAGE_COST}`,
+    ),
   ];
   const pid = readRunningPid(paths.pidFile, deps.isRunning ?? isDaemonProcess);
   const plan = {
     config: file.path,
     changes: update.steps,
     install,
-    reload: update.steps.length > 0 && pid !== undefined,
+    warnings: installs.warnings,
+    // A reload also starts a running daemon's build of a missing image.
+    reload: (update.steps.length > 0 || images.length > 0) && pid !== undefined,
   };
   if (plan.changes.length === 0 && install.length === 0) {
     if (options.json) deps.out(JSON.stringify({ plan, applied: false }));
@@ -632,6 +725,9 @@ async function updateCapabilities(
         ? "  - Reload the running amika-hostd"
         : "  - amika-hostd is not running; `amika-hostd up` applies it",
     );
+    for (const warning of plan.warnings) {
+      deps.err(`amika-hostd: warning: ${warning}`);
+    }
   }
   if (options.dryRun) {
     if (options.json) deps.out(JSON.stringify({ plan, applied: false }));
@@ -649,64 +745,21 @@ async function updateCapabilities(
       return 0;
     }
   }
-  if (installsLume) await (deps.installLume ?? installLume)(deps);
-  if (turnsOnBareMetal) await prepareBareMetal(next, deps);
-  (deps.writeConfigFile ?? writePrivateFile)(file.path, update.contents);
+  await runInstalls(installs);
+  if (plan.changes.length > 0) {
+    (deps.writeConfigFile ?? writePrivateFile)(file.path, update.contents);
+  }
   const result = plan.reload
     ? await signalReload(pid!, paths, deps)
     : undefined;
   if (options.json) {
     deps.out(JSON.stringify({ plan, applied: true, reload: result }));
   } else {
-    deps.out(`Wrote ${file.path}.`);
+    if (plan.changes.length > 0) deps.out(`Wrote ${file.path}.`);
     if (result) printReloadResult(result, deps);
   }
   if (result?.ok) await reportToAmika(deps);
   return result === undefined || result.ok ? 0 : 1;
-}
-
-/** Where `lume` is: on `PATH`, else where Lume's installer puts it. */
-export function findLume(env: NodeJS.ProcessEnv): string | undefined {
-  const dirs = [
-    ...(env.PATH ?? "").split(path.delimiter).filter(Boolean),
-    path.join(env.HOME || userInfo().homedir, ".local", "bin"),
-  ];
-  for (const dir of dirs) {
-    const candidate = path.join(dir, "lume");
-    try {
-      accessSync(candidate, constants.X_OK);
-      return candidate;
-    } catch {
-      // Not here.
-    }
-  }
-  return undefined;
-}
-
-/** Run Lume's installer for `LUME_VERSION`, its output on stderr. */
-async function installLume(deps: CliDeps): Promise<void> {
-  const script = `https://raw.githubusercontent.com/trycua/cua/lume-v${LUME_VERSION}/libs/lume/scripts/install.sh`;
-  deps.out(`Installing Lume ${LUME_VERSION}...`);
-  const code = await new Promise<number | null>((resolve, reject) => {
-    const child = spawn(
-      "/bin/bash",
-      [
-        "-c",
-        `set -o pipefail; curl -fsSL ${script} | bash -s -- --no-background-service`,
-      ],
-      {
-        env: { ...deps.env, LUME_VERSION },
-        stdio: ["ignore", process.stderr, process.stderr],
-      },
-    );
-    child.once("error", reject);
-    child.once("close", resolve);
-  });
-  if (code !== 0 || findLume(deps.env) === undefined) {
-    throw new DaemonError(
-      `Lume's installer failed (exit ${code}); nothing else was changed`,
-    );
-  }
 }
 
 /**
@@ -795,7 +848,7 @@ function upgradeConfigOnDisk(deps: CliDeps): number {
 /** Run `setup`, reporting Ctrl-C as a setup that changed nothing. */
 async function setup(
   deps: CliDeps,
-  options: { fromUp?: boolean } = {},
+  options: { fromUp?: boolean; runtimes?: RuntimeChange } = {},
 ): Promise<number> {
   if (!deps.prompt || !deps.promptSecret) {
     throw new ConfigError(
@@ -891,6 +944,7 @@ function skillContext(deps: CliDeps): SkillContext {
     configPath: file?.path ?? configFilePaths(deps.env)[0],
     logFile: daemonPaths(deps.env).logFile,
     localUrl: localUrl(reachable, port),
+    runtimes: platformOf(deps).runtimes(),
   };
 }
 
@@ -976,7 +1030,64 @@ function hasSettings(config: HostdConfig): boolean {
   return REGISTRATION_SETTINGS.every((key) => config[key] !== undefined);
 }
 
-function parseCommand(args: readonly string[]): ParsedCommand {
+/**
+ * What lets `up` start a tunnel host without an API key: its enrolment
+ * record and its attachment credential, both kept from the last `up` that
+ * had a key. `undefined` whenever registration is due instead: a key is
+ * available, the host listens, it was never enrolled, or it has no secret
+ * key, which setup supplies.
+ *
+ * Nothing new is trusted to the host for this. The credential is the one
+ * the daemon dials with anyway, and the gateway still checks it with
+ * Amika, so a deleted host, a rotated credential, or a disabled owning
+ * end-user is refused there. The credential is read from the store the
+ * config chose, and only that one.
+ */
+function storedTunnelStart(
+  config: HostdConfig,
+  deps: CliDeps,
+): { attachmentCredential: string } | undefined {
+  if (
+    config.apiKey !== undefined ||
+    config.transport !== "tunnel" ||
+    config.secretKey === undefined
+  ) {
+    return undefined;
+  }
+  if (readTunnelEnrolment(enrolmentFileFor(config, deps)) === undefined) {
+    return undefined;
+  }
+  const attachmentCredential = secretsFor(
+    config,
+    deps,
+  ).attachmentCredential.get();
+  if (
+    attachmentCredential === undefined ||
+    attachmentCredential.trim() === ""
+  ) {
+    return undefined;
+  }
+  return { attachmentCredential };
+}
+
+/**
+ * Say that `up` started from the stored enrolment, and what that skipped:
+ * nothing reached Amika, so config changes wait for an `up` with a key.
+ */
+function announceStoredStart(deps: CliDeps): void {
+  deps.out(
+    "No Amika API key, so this host started from its stored tunnel enrolment without contacting Amika.",
+  );
+  deps.out(
+    "Config changes (sizes, runtimes, transport) were not sent to Amika; the next `amika-hostd up` with an API key sends them.",
+  );
+}
+
+/**
+ * Parse argv into a command, throwing `UsageError` for anything the command
+ * does not take. Exported so a test checks the setup skill's commands.
+ */
+export function parseCommand(args: readonly string[]): ParsedCommand {
   let parsed;
   try {
     parsed = parseArgs({
@@ -1009,9 +1120,11 @@ function parseCommand(args: readonly string[]): ParsedCommand {
   const [command, ...rest] = positionals;
   const flags = { port: values.port, host: values.host };
   switch (command) {
-    case "setup":
+    case "setup": {
       rejectOptions(command, values, [
-        ...CAPABILITY_ONLY,
+        "json",
+        "dry-run",
+        "yes",
         "fg",
         "smolvm",
         "port",
@@ -1027,13 +1140,24 @@ function parseCommand(args: readonly string[]): ParsedCommand {
           "--skill and --non-interactive do not go together",
         );
       }
+      const enable = (values.enable ?? []).map(runtimeOption);
+      const disable = (values.disable ?? []).map(runtimeOption);
+      if (values.skill && (enable.length > 0 || disable.length > 0)) {
+        throw new UsageError("--skill takes no --enable or --disable");
+      }
+      const both = enable.find((name) => disable.includes(name));
+      if (both) {
+        throw new UsageError(`--enable and --disable both name ${both}`);
+      }
       return {
         help: false,
         command,
         skill: values.skill ?? false,
         nonInteractive: values["non-interactive"] ?? false,
         hostname: values.hostname,
+        runtimes: { enable, disable },
       };
+    }
     case "up":
       rejectOptions(command, values, [
         ...CAPABILITY_ONLY,
@@ -1043,6 +1167,25 @@ function parseCommand(args: readonly string[]): ParsedCommand {
       ]);
       expectArguments(rest, 0);
       return { help: false, command, fg: values.fg ?? false, flags };
+    case "uninstall":
+      rejectOptions(command, values, [
+        ...SETUP_ONLY,
+        "json",
+        "enable",
+        "disable",
+        "fg",
+        "smolvm",
+        "port",
+        "host",
+        "secret-key-from-up",
+      ]);
+      expectArguments(rest, 0);
+      return {
+        help: false,
+        command,
+        yes: values.yes ?? false,
+        dryRun: values["dry-run"] ?? false,
+      };
     case "down":
     case "status":
     case "version":
@@ -1079,11 +1222,6 @@ function parseCommand(args: readonly string[]): ParsedCommand {
       if (rest.length === 1 && rest[0] === "update") {
         const enable = (values.enable ?? []).map(runtimeOption);
         const disable = (values.disable ?? []).map(runtimeOption);
-        if (enable.length === 0 && disable.length === 0) {
-          throw new UsageError(
-            "capabilities update needs --enable <runtime> or --disable <runtime>",
-          );
-        }
         const both = enable.find((name) => disable.includes(name));
         if (both) {
           throw new UsageError(`--enable and --disable both name ${both}`);
@@ -1373,18 +1511,6 @@ function machineFacts(
 
 function platformOf(deps: Pick<CliDeps, "platform">): HostPlatform {
   return deps.platform ?? currentHostPlatform();
-}
-
-/**
- * Before the `bare_metal` runtime runs: make sure amikad is installed (a new
- * hostd may pin a newer one than the last install).
- */
-async function prepareBareMetal(config: HostdConfig, deps: CliDeps) {
-  await (deps.installAmikad ?? ensureAmikad)(config, {
-    env: deps.env,
-    platform: platformOf(deps),
-    out: deps.out,
-  });
 }
 
 /**
@@ -1718,6 +1844,8 @@ async function startBackground(
   flags: HostdFlags,
   config: HostdConfigWith<"secretKey">,
   deps: CliDeps,
+  /** The attachment credential, when `up` has already read it. */
+  attachmentCredential?: string,
 ) {
   const paths = daemonPaths(deps.env);
   const forwarded = [
@@ -1735,10 +1863,11 @@ async function startBackground(
       // handed over with the secret key.
       attachmentCredential:
         config.transport === "tunnel"
-          ? (deps.openSecrets ?? openSecretStore)(
+          ? (attachmentCredential ??
+            (deps.openSecrets ?? openSecretStore)(
               config.secretStore,
               deps.env,
-            ).attachmentCredential.get()
+            ).attachmentCredential.get())
           : undefined,
     },
   );
@@ -1943,11 +2072,14 @@ async function serveInForeground(
   let server:
     | { port?: number; connectionId?: string; close: () => Promise<void> }
     | undefined;
+  /** The background build of Lume's missing templates, while it runs. */
+  let buildingLume: Promise<void> | undefined;
   const prepull: PrepullProgress = {
     // Every throwaway machine name the pre-pull uses. Each is random, so
     // hiding them all, deleted or not, never hides a rig.
     used: new Set(),
     pulling: new Set(),
+    buildingLume: new Set(),
   };
   const stopAll = async () => {
     // However the daemon stops, not only on a signal, so the pre-pull never
@@ -1958,6 +2090,11 @@ async function serveInForeground(
       await server?.close();
     } finally {
       try {
+        // The build was told to stop above; its commands clean up as they
+        // exit (build.sh deletes a half-built template), and that must be
+        // done before the daemon is, or a quick restart would find the
+        // half-built template and take it for a finished one.
+        await buildingLume;
         await routed?.shutdown();
         await stopSmolvm(runtime, deps);
       } finally {
@@ -2014,16 +2151,67 @@ async function serveInForeground(
       await (deps.notifyReady ?? notifyParent)({ port: server.port });
     }
     await routed?.resume();
+    // As the pre-pull below, but for Lume: build each macOS template its
+    // presets boot that Lume lacks, after startup and after each reload
+    // (which may have turned Lume on), one build at a time.
+    /** Stops the running build: the daemon stopping, or Lume turned off. */
+    let lumeBuild: AbortController | undefined;
+    /** A reload came during a build, so look again once it is done. */
+    let rescanLume = false;
+    const buildLumeImages = () => {
+      if (!serving.runtimes.runtimes.lume) {
+        // A reload turned Lume off: its build has no use any more.
+        lumeBuild?.abort();
+        return;
+      }
+      if (interrupted.signal.aborted) return;
+      if (buildingLume) {
+        // The reload may have added or changed a preset.
+        rescanLume = true;
+        return;
+      }
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      interrupted.signal.addEventListener("abort", stop, { once: true });
+      lumeBuild = controller;
+      buildingLume = (deps.buildMacosImages ?? buildMacosImagesInBackground)({
+        templates: Object.values(presetImages(serving.runtimes, "lume")),
+        config: serving,
+        env: deps.env,
+        out: deps.out,
+        err: deps.err,
+        platform: platformOf(deps),
+        findLume: deps.findLume,
+        signal: controller.signal,
+        building: prepull.buildingLume,
+      })
+        .catch((error: unknown) => {
+          // Never let the background build take the daemon down with it.
+          deps.err(
+            `amika-hostd: building Lume's macOS images stopped: ${errorMessage(error)}`,
+          );
+        })
+        .finally(() => {
+          interrupted.signal.removeEventListener("abort", stop);
+          buildingLume = undefined;
+          lumeBuild = undefined;
+          if (rescanLume) {
+            rescanLume = false;
+            buildLumeImages();
+          }
+        });
+    };
     if (routed && deps.reloadSignal) {
       const reloader = routed;
       let reloading = Promise.resolve();
       stopReloads = deps.reloadSignal(() => {
         // One at a time, in the order the signals came.
-        reloading = reloading.then(() =>
-          reloadRuntimes(serving, reloader, paths, deps),
-        );
+        reloading = reloading
+          .then(() => reloadRuntimes(serving, reloader, paths, deps))
+          .then(buildLumeImages);
       });
     }
+    buildLumeImages();
     // Only a daemon running its own smolvm fills that smolvm's image cache.
     if (runtime) {
       (deps.prepull ?? prepullOn)(runtime.apiUrl, {
@@ -2086,6 +2274,7 @@ function bareMetalRuntimeFor(
     amikadStateDir: paths.amikadStateDir,
     amikad: amikadBinary(config, deps.env),
     logFile: paths.amikadLogFile,
+    pidFile: paths.amikadPidFile,
     resources: () => platform.detectResources(),
     err: deps.err,
   });
@@ -2125,6 +2314,46 @@ function announcePrepull(
     "Each is several GB. Once an image has downloaded, its rigs start without downloading it again; until then, a rig of it is refused, saying the image is still downloading.",
   );
   // In the foreground the daemon reports progress here, not in the log.
+  deps.out(
+    foreground
+      ? "Progress is reported below."
+      : `Progress: ${daemonPaths(deps.env).logFile}`,
+  );
+}
+
+/**
+ * The Lume templates the daemon will build in the background, for `up` to
+ * announce. Lume failing to say is only a missing announcement: the daemon
+ * checks again, and logs why.
+ */
+async function unbuiltLumeImages(
+  config: HostdConfig,
+  deps: CliDeps,
+): Promise<string[]> {
+  try {
+    return await (deps.missingMacosImages ?? missingMacosImages)(
+      Object.values(presetImages(config.runtimes, "lume")),
+      deps,
+    );
+  } catch {
+    return [];
+  }
+}
+
+/** Tell the operator the daemon is building Lume's macOS images, as `announcePrepull` does for smol's. */
+function announceLumeBuild(
+  templates: string[],
+  deps: CliDeps,
+  { foreground }: { foreground: boolean },
+) {
+  if (templates.length === 0) return;
+  deps.out("");
+  deps.out(
+    `Building the macOS image Lume rigs boot in the background: ${templates.join(", ")}`,
+  );
+  deps.out(
+    `${MACOS_IMAGE_COST} Until it is built, a macOS rig is refused, saying Lume has not finished setting up.`,
+  );
   deps.out(
     foreground
       ? "Progress is reported below."
@@ -2182,11 +2411,14 @@ async function startSmolvm(
 
 /**
  * What the daemon's pre-pull is doing, for the app to read: the throwaway
- * machine names it has used, and the images it is caching right now.
+ * machine names it has used, the images it is caching right now, and the
+ * Lume templates it is building.
  */
 interface PrepullProgress {
   used: Set<string>;
   pulling: Set<string>;
+  /** The Lume templates the daemon is building or has yet to build. */
+  buildingLume: Set<string>;
 }
 
 async function listen(
@@ -2248,6 +2480,7 @@ function handlerOptions(
     hiddenMachines: () =>
       new Set([...prepull.used, ...prepullMachines(paths.prepullFile)]),
     pullingImages: () => prepull.pulling,
+    buildingLumeImages: () => prepull.buildingLume,
     // Only a daemon that started smolvm knows where its log is.
     smolvmLogFile: packing.smolvm ? paths.smolvmLogFile : undefined,
   };
@@ -2265,6 +2498,9 @@ async function stopSmolvm(runtime: ManagedSmolvm | undefined, deps: CliDeps) {
 
 /** Long enough for the daemon's own shutdown, which includes smolvm's. */
 const DOWN_TIMEOUT_MS = SHUTDOWN_GRACE_MS + SMOLVM_STOP_TIMEOUT_MS + 5_000;
+
+/** How long `down` waits for a left-behind amikad, which stops its sshd. */
+const AMIKAD_STOP_TIMEOUT_MS = 10_000;
 
 /**
  * Stop the daemon, which stops its smolvm, and then any smolvm a daemon left
@@ -2300,15 +2536,54 @@ async function down(deps: CliDeps): Promise<number> {
     // Left by a run that never got to clean up (a reboot, say).
     removeStaleSmolvmFiles(paths);
   }
+  // A daemon that stops normally stops its amikad first; one that crashed
+  // leaves it running, with its sshd.
+  const isAmikad = deps.isAmikadRunning ?? isAmikadProcess;
+  const amikad = readRunningPid(paths.amikadPidFile, isAmikad);
+  if (amikad !== undefined) {
+    deps.out(`Stopping amikad (pid ${amikad})`);
+    if (
+      !(await stop(amikad, isAmikad, { timeoutMs: AMIKAD_STOP_TIMEOUT_MS }))
+    ) {
+      throw new DaemonError(
+        `amikad (pid ${amikad}) did not exit within ${AMIKAD_STOP_TIMEOUT_MS / 1000}s; see ${paths.amikadLogFile}`,
+      );
+    }
+    removePidFile(paths.amikadPidFile, amikad);
+  }
   const stopped = [
     ...(daemon === undefined ? [] : ["amika-hostd"]),
     ...(smolvm === undefined ? [] : ["smolvm"]),
+    ...(amikad === undefined ? [] : ["amikad"]),
   ];
   deps.out(
     stopped.length === 0
       ? "amika-hostd is not running"
       : `Stopped ${stopped.join(" and ")}`,
   );
+  return 0;
+}
+
+/**
+ * Stop the daemon, then delete what its runtimes installed (`uninstall.ts`).
+ * An unreadable config deletes only what needs none: smolvm.
+ */
+async function uninstallHost(
+  deps: CliDeps,
+  options: { yes: boolean; dryRun: boolean },
+): Promise<number> {
+  if (!options.dryRun) await down(deps);
+  let config: HostdConfig | undefined;
+  try {
+    config = resolveTolerant(deps);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    deps.err(`amika-hostd: ${error.message}; skipping Lume`);
+  }
+  const index = (deps.machineIndex ?? fileMachineIndex)(
+    daemonPaths(deps.env).machineIndexFile,
+  );
+  await uninstall(config, index, options, deps);
   return 0;
 }
 
