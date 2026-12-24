@@ -34,7 +34,10 @@ install -D -m 0755 "$temporary_dir/docker-buildx" \
 # which cannot mount when /var/lib/docker itself sits on overlayfs (a nested
 # container with no volume there) and, unlike the overlay2 graph driver, does
 # not fall back to vfs. Keep the graph drivers so Docker starts everywhere it
-# did on 28.x: overlay2 on a real filesystem, vfs on overlayfs.
+# did on 28.x: overlay2 on a real filesystem, vfs on overlayfs. vfs is a last
+# resort, not a target: it copies every layer in full. docker-setup.sh moves
+# /var/lib/docker onto the rig's disk where the runtime exposes one (smolvm),
+# so only a nested container with no volume at /var/lib/docker still gets vfs.
 install -D -m 0644 /dev/stdin /etc/docker/daemon.json <<'JSON'
 {"features": {"containerd-snapshotter": false}}
 JSON
