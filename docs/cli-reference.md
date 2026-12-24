@@ -400,8 +400,9 @@ the same SSH state, write their settings to the Windows profile
 instead of the WSL home, and open the Windows app. `--app orca` mirrors the
 same SSH state and opens the Windows build of Orca, which imports the host
 from `%USERPROFILE%\.ssh\config`. This needs WSL interop (`cmd.exe`,
-`wslpath`) and `WSL_DISTRO_NAME` set (any interactive WSL shell sets it);
-without them these apps fail instead of configuring only the WSL side.
+`wslpath`, `whoami.exe`, `icacls.exe`) and `WSL_DISTRO_NAME` set (any
+interactive WSL shell sets it); without them these apps fail instead of
+configuring only the WSL side.
 
 If a desktop app is not installed on Windows, the command still finishes the
 setup and says it could not launch the app.
