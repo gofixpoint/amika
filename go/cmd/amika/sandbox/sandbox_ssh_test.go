@@ -557,7 +557,7 @@ func stubWSLSeams(t *testing.T) (*[]wslbridge.Target, *[][]string) {
 	var mirrored []wslbridge.Target
 	var launched [][]string
 
-	prevIsWSL, prevTarget, prevExe, prevLaunch, prevMirror := wslIsWSL, wslResolveTarget, wslEditorExe, wslLaunchWindows, mirrorSSHToWindows
+	prevIsWSL, prevTarget, prevExe, prevLaunch, prevOpenURL, prevMirror := wslIsWSL, wslResolveTarget, wslEditorExe, wslLaunchWindows, wslOpenURL, mirrorSSHToWindows
 	wslIsWSL = func() bool { return true }
 	windowsHome := t.TempDir()
 	wslResolveTarget = func() (wslbridge.Target, error) {
@@ -576,12 +576,16 @@ func stubWSLSeams(t *testing.T) (*[]wslbridge.Target, *[][]string) {
 		launched = append(launched, append([]string{exe}, args...))
 		return nil
 	}
+	wslOpenURL = func(url string) error {
+		launched = append(launched, []string{url})
+		return nil
+	}
 	mirrorSSHToWindows = func(_ basedir.Paths, target wslbridge.Target) error {
 		mirrored = append(mirrored, target)
 		return nil
 	}
 	t.Cleanup(func() {
-		wslIsWSL, wslResolveTarget, wslEditorExe, wslLaunchWindows, mirrorSSHToWindows = prevIsWSL, prevTarget, prevExe, prevLaunch, prevMirror
+		wslIsWSL, wslResolveTarget, wslEditorExe, wslLaunchWindows, wslOpenURL, mirrorSSHToWindows = prevIsWSL, prevTarget, prevExe, prevLaunch, prevOpenURL, prevMirror
 	})
 	return &mirrored, &launched
 }
@@ -719,6 +723,34 @@ func TestOpenDesktopAppFailsWhenWindowsSideUnreachable(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestOpenDesktopAppReportsMissingWindowsApp keeps a WSL launch from claiming
+// to open an app that is not installed on Windows. The SSH setup still
+// succeeded, so the command does too.
+func TestOpenDesktopAppReportsMissingWindowsApp(t *testing.T) {
+	for editor, name := range map[string]string{"claude": "Claude Desktop", "codex": "Codex"} {
+		t.Run(editor, func(t *testing.T) {
+			stubWSLSeams(t)
+			wslOpenURL = func(string) error { return wslbridge.ErrNoURLHandler }
+			paths, _ := testSSHPaths(t)
+
+			cmd := &cobra.Command{}
+			out := &bytes.Buffer{}
+			cmd.SetOut(out)
+			target := sandboxSSHAlias{alias: "my-sandbox.sb_abc.prod.amika", sandboxName: "my-sandbox", repoName: "biz"}
+			if err := openSandboxInEditor(cmd, editor, paths, target, ""); err != nil {
+				t.Fatalf("openSandboxInEditor(%s): %v", editor, err)
+			}
+			want := "Could not launch " + name + " automatically (" + wslbridge.ErrNoURLHandler.Error() + ")"
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("output missing %q:\n%s", want, out)
+			}
+			if strings.Contains(out.String(), "Opening "+name) {
+				t.Errorf("output claims %s is opening:\n%s", name, out)
+			}
+		})
 	}
 }
 
