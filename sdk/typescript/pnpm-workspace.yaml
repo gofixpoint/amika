@@ -14,4 +14,5 @@ overrides:
   source-map-js: 1.2.2
   vite: 7.3.8
   cross-spawn: 7.1.2
-  minimatch@11: 11.0.22
+  minimatch@11: 11.0.26
+  "@isaacs/nonrecursive-glob-match": 1.1.13
