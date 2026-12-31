@@ -24,7 +24,7 @@
     "hono": "4.13.27",
     "smol-toml": "1.9.0",
     "smolmachines": "1.22.2",
-    "ws": "8.23.1",
+    "ws": "8.23.4",
     "zod": "4.6.7"
   },
   "devDependencies": {

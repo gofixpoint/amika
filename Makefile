@@ -13,16 +13,17 @@ export GOCACHE := $(CURDIR)/.gocache
 # a repo-relative path pushes the unix sockets the internal/ssh tests bind
 # past the 108-byte sun_path limit.
 
-# Go 1.27.0-1.27.3 predate the GO-2026-6859 net/http fix (1.27.0-1.27.2 also
-# the GO-2026-6809 denylist), yet satisfy go.mod's `go 1.26.11` floor, so Go
-# keeps them instead of switching toolchains.
+# Go 1.27.0-1.27.4 predate the net/http and mime/multipart fixes in 1.27.5
+# (GO-2026-7037, -7039, -7049, -7051, -7052; 1.27.0-1.27.3 also GO-2026-6859,
+# 1.27.0-1.27.2 also the GO-2026-6809 denylist), yet satisfy go.mod's
+# `go 1.26.12` floor, so Go keeps them instead of switching toolchains.
 # Asking from $(GO_DIR) reports the toolchain go.mod would select.
-GO_VULNERABLE = ^go1\.27(\.[0-3])?([^0-9.]|$$)
+GO_VULNERABLE = ^go1\.27(\.[0-4])?([^0-9.]|$$)
 
 goenv:
 	@v=$$(go -C $(GO_DIR) env GOVERSION); \
 	if printf '%s\n' "$$v" | grep -Eq '$(GO_VULNERABLE)'; then \
-		echo "$$v is affected by GO-2026-6859; use Go 1.26.11+ or 1.27.4+" >&2; \
+		echo "$$v is affected by GO-2026-7052 and others; use Go 1.26.12+ or 1.27.5+" >&2; \
 		exit 1; \
 	fi
 	mkdir -p "$(GOCACHE)"
