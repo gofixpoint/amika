@@ -7,9 +7,11 @@ package wslbridge
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -59,14 +61,15 @@ func Distro() (string, error) {
 	return distro, nil
 }
 
-// Target names the Windows side an editor launch needs: the user's .ssh
-// directory in both path spellings, the WSL distribution a proxy command must
-// re-enter, and the Windows account name used for ACL grants.
+// Target names the Windows side an editor launch needs: the user's profile
+// as a WSL path (where Windows apps keep dotfile config such as .claude and
+// .codex), the user's .ssh directory in both path spellings, and the WSL
+// distribution a proxy command must re-enter.
 type Target struct {
+	Home          string
 	SSHDir        string
 	SSHDirWindows string
 	Distro        string
-	User          string
 }
 
 // ResolveTarget collects the Windows-side facts the SSH mirror and the editor
@@ -80,16 +83,37 @@ func ResolveTarget() (Target, error) {
 	if err != nil {
 		return Target{}, err
 	}
-	sshDirWindows := profile + "\\.ssh"
-	sshDir, err := toWSLPath(sshDirWindows)
+	home, err := toWSLPath(profile)
 	if err != nil {
 		return Target{}, err
 	}
-	user := profile[strings.LastIndexByte(profile, '\\')+1:]
-	if user == "" {
-		return Target{}, fmt.Errorf("derive Windows account name from profile %q", profile)
+	return Target{
+		Home:          home,
+		SSHDir:        path.Join(home, ".ssh"),
+		SSHDirWindows: profile + "\\.ssh",
+		Distro:        distro,
+	}, nil
+}
+
+// whoamiSIDField matches the SID column of `whoami /user /fo csv /nh`, the
+// last quoted field of its output.
+var whoamiSIDField = regexp.MustCompile(`"(S-1-[0-9]+(?:-[0-9]+)+)"$`)
+
+// UserSID returns the security identifier of the Windows user WSL interop
+// runs as. ACL grants name the user by SID because no name amika can read
+// reliably names the account: a renamed account keeps its old profile folder,
+// and domain and Microsoft accounts need a qualified name.
+func UserSID() (string, error) {
+	out, err := runInterop("whoami.exe", "/user", "/fo", "csv", "/nh")
+	if err != nil {
+		return "", fmt.Errorf("look up the Windows user's SID: %w", err)
 	}
-	return Target{SSHDir: sshDir, SSHDirWindows: sshDirWindows, Distro: distro, User: user}, nil
+	out = strings.TrimSpace(out)
+	match := whoamiSIDField.FindStringSubmatch(out)
+	if match == nil {
+		return "", fmt.Errorf("whoami.exe returned %q for the Windows user's SID", out)
+	}
+	return match[1], nil
 }
 
 // UserProfile returns the Windows user profile directory (for example
@@ -197,8 +221,59 @@ func checkCmdArg(arg string) error {
 	return nil
 }
 
-// LaunchDetached starts a Windows executable through cmd.exe's start command
-// and returns as soon as it is spawned. The empty title argument keeps start
+// ErrNoURLHandler reports that Windows has no app installed for a URL's scheme.
+var ErrNoURLHandler = errors.New("no app is installed on Windows for this link")
+
+// urlScheme matches the scheme of a URL. Its characters are literal inside a
+// single-quoted PowerShell string, so a match can be embedded in one.
+var urlScheme = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*):`)
+
+// appNotInstalled is the LaunchQuerySupportStatus name Windows answers with
+// when nothing handles a URL scheme.
+const appNotInstalled = "AppNotInstalled"
+
+// queryURLSupportScript prints the LaunchQuerySupportStatus name for a URL.
+// It asks the Windows launcher rather than reading the registry because apps
+// installed as MSIX packages declare their schemes in the package manifest.
+// Windows PowerShell cannot await a WinRT operation directly, so the script
+// converts it to a .NET task; the ? in the type name pattern stands for the
+// backtick a Go raw string cannot hold. It contains no double quotes, which
+// would need escaping to survive the interop command line.
+const queryURLSupportScript = `$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.System.Launcher, Windows.System, ContentType = WindowsRuntime]
+$null = [Windows.System.LaunchQuerySupportStatus, Windows.System, ContentType = WindowsRuntime]
+$null = [Windows.System.LaunchQuerySupportType, Windows.System, ContentType = WindowsRuntime]
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -like 'IAsyncOperation?1'
+} | Select-Object -First 1
+$query = [Windows.System.Launcher]::QueryUriSupportAsync([uri]'%s://x', [Windows.System.LaunchQuerySupportType]::Uri)
+$task = $asTask.MakeGenericMethod([Windows.System.LaunchQuerySupportStatus]).Invoke($null, @($query))
+if (-not $task.Wait(5000)) { throw 'timed out' }
+$task.Result.ToString()`
+
+// OpenURL opens a URL with the Windows app installed for its scheme, and
+// returns ErrNoURLHandler when there is none: cmd.exe's start command would
+// spawn successfully and leave the user with a Windows prompt instead. Only a
+// definite answer stops the launch; if Windows cannot be asked (PowerShell
+// blocked, say), the URL is opened anyway.
+func OpenURL(url string) error {
+	match := urlScheme.FindStringSubmatch(url)
+	if match == nil {
+		return fmt.Errorf("URL %q has no scheme", url)
+	}
+	status, err := runInterop("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+		fmt.Sprintf(queryURLSupportScript, match[1]))
+	if err == nil && strings.TrimSpace(status) == appNotInstalled {
+		return ErrNoURLHandler
+	}
+	return LaunchDetached(url)
+}
+
+// LaunchDetached starts a Windows executable, or opens a URL with the app
+// Windows registered for its scheme, through cmd.exe's start command and
+// returns as soon as it is spawned. The empty title argument keeps start
 // from treating a quoted executable path as the window title.
 func LaunchDetached(windowsExe string, args ...string) error {
 	for _, arg := range append([]string{windowsExe}, args...) {

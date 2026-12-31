@@ -243,7 +243,7 @@ describe("the macOS keychain", () => {
 
   it("refuses a keychain it cannot read, saying how to fix it", () => {
     expect(() => open(security({ locked: true })).apiKey.get()).toThrow(
-      'Cannot read the Amika API key for amika-hostd from your macOS login keychain; unlock it and run `amika-hostd setup` again, or set `secret_store = "file"` to keep secrets in files',
+      'Cannot read the Amika API key for amika-hostd from your macOS login keychain; unlock it and run the command again, or set `secret_store = "file"` to keep secrets in files',
     );
   });
 
@@ -339,6 +339,7 @@ function secretTool({
   shadow,
   dropStore = false,
   hang = false,
+  killed = false,
 }: {
   stderr?: string;
   missing?: boolean;
@@ -347,6 +348,8 @@ function secretTool({
   shadow?: string;
   dropStore?: boolean;
   hang?: boolean;
+  /** Killed by a signal from outside, not by the timeout. */
+  killed?: boolean;
 } = {}) {
   const items = new Map<string, string>();
   const run = vi.fn(
@@ -363,6 +366,7 @@ function secretTool({
         });
         return { status: null, stdout: "", signal: "SIGTERM", error };
       }
+      if (killed) return { status: null, stdout: "", signal: "SIGTERM" };
       if (stderr) return { status: 1, stdout: "", stderr };
       const account = args[args.indexOf("account") + 1];
       const value = items.get(account);
@@ -431,7 +435,7 @@ describe("the Linux Secret Service", () => {
     const fake = secretTool({ locked: true });
     fake.items.set("secret-key", "s".repeat(64));
     expect(() => open(fake).secretKey?.get()).toThrow(
-      `The amika-hostd secret key is in your desktop keyring (Secret Service), but it is locked; unlock it and run \`amika-hostd setup\` again, or ${FILES}`,
+      `The amika-hostd secret key is in your desktop keyring (Secret Service), but it is locked; unlock it and run the command again, or ${FILES}`,
     );
   });
 
@@ -458,7 +462,7 @@ describe("the Linux Secret Service", () => {
         secretTool({ stderr: "secret-tool: Something broke\nmore" }),
       ).apiKey.get(),
     ).toThrow(
-      `Cannot read the Amika API key for amika-hostd from your desktop keyring (Secret Service) (secret-tool: Something broke); unlock it and run \`amika-hostd setup\` again, or ${FILES}`,
+      `Cannot read the Amika API key for amika-hostd from your desktop keyring (Secret Service) (secret-tool: Something broke); unlock it and run the command again, or ${FILES}`,
     );
   });
 
@@ -485,8 +489,14 @@ describe("the Linux Secret Service", () => {
     );
   });
 
-  it("says secret-tool did not finish, rather than read the item as unset", () => {
+  it("says a keyring prompt may be waiting when secret-tool times out, rather than read the item as unset", () => {
     expect(() => open(secretTool({ hang: true })).apiKey.get()).toThrow(
+      /^secret-tool did not answer within 60 seconds.*password prompt to unlock the keyring/,
+    );
+  });
+
+  it("says secret-tool did not finish when something else kills it", () => {
+    expect(() => open(secretTool({ killed: true })).apiKey.get()).toThrow(
       /^secret-tool did not finish \(SIGTERM\)/,
     );
   });

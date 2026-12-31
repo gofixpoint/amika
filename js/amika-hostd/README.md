@@ -16,7 +16,9 @@ a port yourself, through ngrok or Cloudflare Tunnel, the daemon can
 
 ## Requirements
 
-- Linux x86_64 or arm64 with glibc 2.34+ and KVM, or macOS on Apple silicon
+- Linux x86_64 or arm64 with glibc 2.34+ and KVM, or macOS on Apple silicon.
+  On Windows 11, a WSL 2 distribution counts as Linux; see
+  [WSL 2 on Windows](#wsl-2-on-windows).
 - `e2fsprogs`, only if a rig size has a disk under 20 GiB: smolvm shrinks its
   template with `resize2fs`
 - Outbound HTTPS from the machine to Amika. A [listening](#listening-on-a-port)
@@ -189,6 +191,49 @@ failed build is logged, and the next `amika-hostd up` or `reload` picks up
 where it stopped. Then create a rig with
 `amika rig create --host <host> --runtime lume`. macOS runs at most two macOS
 VMs at a time, and Lume rigs have no snapshots.
+
+## WSL 2 on Windows
+
+On Windows 11, amika-hostd runs inside a WSL 2 distribution as on any Linux
+host, and runs Linux VM rigs there with KVM. Install and set it up from a
+WSL terminal with the steps above. These notes assume systemd is on in the
+distribution, as on a new Ubuntu install (`[boot]` `systemd=true` in
+`/etc/wsl.conf`). A few things work differently from a Linux machine:
+
+- **KVM.** WSL 2 on Windows 11 gives a distribution `/dev/kvm` through
+  nested virtualization, which is on by default. If setup says `/dev/kvm`
+  was not found, check that `%UserProfile%\.wslconfig` does not set
+  `nestedVirtualization=false` under `[wsl2]`, then run `wsl --shutdown`
+  from Windows and open the distribution again.
+- **The `kvm` group.** If setup says this user cannot use `/dev/kvm`, run
+  `sudo usermod -aG kvm $USER`, then restart the distribution so your shell
+  gets the group: `wsl --terminate <distribution>` from Windows, then open
+  it again. `id -nG` should list `kvm`.
+- **Secrets.** A new Ubuntu distribution has no keyring, so setup stops,
+  saying `secret-tool` is not installed. Keep the secrets in files instead
+  by setting `secret_store = "file"` in the config before you run setup.
+  If you install a desktop keyring (GNOME Keyring, say), it starts locked
+  after Windows restarts or WSL shuts down, so the first `amika-hostd up`
+  after that asks for its password in a window that can open behind the
+  terminal. If no answer comes within 60 seconds, the command stops; run it
+  again and answer the prompt. With no Windows desktop session to show the
+  window in, as when you connect to Windows over SSH, no prompt appears and
+  the command says the keyring is locked. Use the file store on a machine
+  nobody sits at.
+- **After a restart.** amika-hostd does not start itself. Open the
+  distribution, run `amika-hostd up`, then start your rigs with
+  `amika rig start`.
+- **Stopping WSL.** `wsl --shutdown` stops the rigs without a clean
+  shutdown, and a rig that was running then loses its disk on the next
+  `up` ([#689](https://github.com/gofixpoint/amika/issues/689)). Run
+  `amika-hostd down` first, which stops rigs and keeps their disks, and do
+  the same before `wsl --terminate` or restarting Windows. WSL also stops a
+  distribution within a minute or so of its last terminal closing, and
+  amika-hostd does not keep it running, so that stop is a hard stop too.
+  While the host serves rigs, keep a WSL terminal open, or turn idle stops
+  off with `instanceIdleTimeout=-1` under `[general]` in
+  `%UserProfile%\.wslconfig`, then run `wsl --shutdown` once so WSL reads
+  it.
 
 ## Configuration
 
